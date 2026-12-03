@@ -1,0 +1,1597 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DropKeep — Technical Manual &amp; Interactive Architecture Simulator</title>
+  <meta name="description" content="Zero-dependency interactive product manual and live workspace simulator for DropKeep: local-first IndexedDB notes, Google Drive LWW sync, Gemini proxy guardrails, multi-app importers, and CLI." />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --ink: #0f172a;
+      --ink-muted: #475569;
+      --ink-faint: #64748b;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --accent-ink: #1d4ed8;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --warn-border: #fcd34d;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --danger-border: #fecaca;
+      --ok: #047857;
+      --ok-bg: #ecfdf5;
+      --ok-border: #a7f3d0;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    html.dark {
+      --bg: #020617;
+      --surface: #0f172a;
+      --surface-alt: #1e293b;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --ink: #f1f5f9;
+      --ink-muted: #cbd5e1;
+      --ink-faint: #94a3b8;
+      --accent: #3b82f6;
+      --accent-soft: #172554;
+      --accent-ink: #93c5fd;
+      --warn: #fbbf24;
+      --warn-bg: #291d05;
+      --warn-border: #78350f;
+      --danger: #fca5a5;
+      --danger-bg: #3b0a0a;
+      --danger-border: #7f1d1d;
+      --ok: #6ee7b7;
+      --ok-bg: #052e1f;
+      --ok-border: #065f46;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono { font-family: var(--mono); }
+
+    a { color: var(--accent-ink); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Sticky Spec Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+    }
+    .topbar-inner {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .brand-name {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .spec-meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .nav-links a, .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      font-family: var(--sans);
+    }
+    .nav-links a:hover, .btn:hover { border-color: var(--border-strong); background: var(--surface-alt); text-decoration: none; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { opacity: 0.92; background: var(--accent); border-color: var(--accent); }
+    .btn-warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+    .btn-danger {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+    .btn-sm { padding: 3px 7px; font-size: 11px; }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    /* Fact Strip */
+    .fact-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .fact-cell {
+      background: var(--surface);
+      padding: 10px 12px;
+    }
+    .fact-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-faint);
+      font-weight: 600;
+    }
+    .fact-value {
+      margin-top: 2px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    /* Section Shell */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .panel-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Interactive Simulator Layout */
+    .sim-layout {
+      display: grid;
+      grid-template-columns: 240px 1fr 370px;
+      min-height: 540px;
+    }
+    @media (max-width: 1080px) {
+      .sim-layout { grid-template-columns: 1fr; }
+    }
+
+    .sim-sidebar {
+      border-right: 1px solid var(--border);
+      padding: 12px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    @media (max-width: 1080px) {
+      .sim-sidebar { border-right: 0; border-bottom: 1px solid var(--border); }
+    }
+
+    .sim-center {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .sim-terminal {
+      border-left: 1px solid var(--border);
+      background: #0b1120;
+      color: #e2e8f0;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      min-width: 0;
+    }
+    @media (max-width: 1080px) {
+      .sim-terminal { border-left: 0; border-top: 1px solid var(--border); }
+    }
+
+    .tree-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 7px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .tree-btn:hover { background: var(--surface-alt); }
+    .tree-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+    .count-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-faint);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Quick Capture Box */
+    .capture-box {
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 10px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .input, textarea, select {
+      width: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+    }
+    textarea {
+      resize: vertical;
+      min-height: 68px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .capture-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .inline-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .banner {
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border: 1px solid var(--border);
+    }
+    .banner-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+    .banner-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+    .banner-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+
+    /* Note Grid inside Simulator */
+    .note-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 10px;
+    }
+    .note-card {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .note-card.locked { border-color: var(--warn-border); }
+    .note-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .note-meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-faint);
+    }
+    .note-body {
+      font-size: 12px;
+      color: var(--ink-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .chk-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      font-size: 12px;
+      margin: 2px 0;
+    }
+    .chk-row input { margin-top: 3px; cursor: pointer; }
+    .chk-done { text-decoration: line-through; color: var(--ink-faint); }
+    .note-actions {
+      margin-top: auto;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    /* Terminal pane */
+    .term-output {
+      flex: 1;
+      min-height: 280px;
+      max-height: 410px;
+      overflow: auto;
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 9px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+    .term-btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+    }
+    .term-btn {
+      text-align: left;
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 5px;
+      padding: 5px 7px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+    .term-btn:hover { background: #334155; border-color: #60a5fa; }
+
+    /* Docs Tabs & Tables */
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-alt);
+    }
+    .tab-btn {
+      padding: 5px 10px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
+    }
+    .tab-pane { padding: 14px; display: none; }
+    .tab-pane.active { display: block; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-faint);
+      background: var(--surface-alt);
+    }
+    pre.code-block {
+      background: #0b1120;
+      color: #e2e8f0;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 11.5px;
+      line-height: 1.45;
+      margin: 8px 0 0 0;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 820px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-row">
+        <span class="brand-name">DropKeep</span>
+        <span class="spec-meta">Local-First Smart Notes · Google Drive LWW Sync · Gemini 3.8 Flash · CLI</span>
+      </div>
+      <nav class="nav-links" aria-label="Document navigation">
+        <a href="#simulator">Live Simulator</a>
+        <a href="#architecture">Reference</a>
+        <a href="#constraints">Engineering Constraints</a>
+        <button id="theme-toggle" type="button" class="btn">Toggle Theme</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Ground-Truth Build & Stack Strip -->
+    <section aria-label="Build and implementation facts" class="fact-grid">
+      <div class="fact-cell">
+        <div class="fact-label">Web Client Stack</div>
+        <div class="fact-value">React 19.0.1 · Vite 8.3.0 · TS 7 · Tailwind v4 · idb-keyval</div>
+      </div>
+      <div class="fact-cell">
+        <div class="fact-label">AI Models &amp; Proxy Routes</div>
+        <div class="fact-value">gemini-3.8-flash (JSON) · gemini-embedding-001 (768d L2) · /api/gemini/*</div>
+      </div>
+      <div class="fact-cell">
+        <div class="fact-label">Sync &amp; Offline Capture</div>
+        <div class="fact-value">Drive API v3 (drive.file) · SW POST /share-target → IDB</div>
+      </div>
+      <div class="fact-cell">
+        <div class="fact-label">Agent CLI &amp; Importers</div>
+        <div class="fact-value">src/cli.ts (npm run cli) · Keep · Markdown · ENEX · Notion · JSON</div>
+      </div>
+    </section>
+
+    <!-- Primary Artifact: Working Interactive Mechanism Demo -->
+    <section id="simulator" class="panel" aria-label="Interactive DropKeep Mechanism Simulator">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">Interactive Core Mechanism Simulator (Client-Side Simulation)</div>
+          <div class="panel-sub">
+            Runs the actual regex heuristics (<code>src/lib/heuristics.ts</code>), Tier-1 URL/Jaccard duplicate detector (<code>src/lib/duplicateDetector.ts</code>), hierarchical folder tree (<code>src/lib/folders.ts</code>), Sacred Lock guardrails, and CLI state mutations live in memory.
+          </div>
+        </div>
+        <div class="inline-group">
+          <button type="button" id="sim-import-keep" class="btn btn-sm">+ Import Sample Keep JSON</button>
+          <button type="button" id="sim-import-md" class="btn btn-sm">+ Import Sample Obsidian MD</button>
+          <button type="button" id="sim-import-enex" class="btn btn-sm">+ Import Sample .enex</button>
+          <button type="button" id="sim-reset" class="btn btn-sm">Reset Workspace</button>
+        </div>
+      </div>
+
+      <div class="sim-layout">
+        <!-- Left: Subfolder Tree -->
+        <aside class="sim-sidebar" aria-label="Folder hierarchy">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:12px;">Folders &amp; Subfolders</strong>
+            <select id="sim-folder-sort" aria-label="Sort folders" style="width:auto;padding:2px 5px;font-size:11px;">
+              <option value="alpha">A–Z</option>
+              <option value="count">Count</option>
+              <option value="recent">Recent</option>
+            </select>
+          </div>
+          <div id="sim-folder-tree"></div>
+
+          <div style="border-top:1px solid var(--border);padding-top:8px;">
+            <div style="font-size:11px;font-weight:600;color:var(--ink-faint);margin-bottom:4px;">ADD SUBFOLDER</div>
+            <div class="inline-group">
+              <input id="sim-new-folder" class="input" placeholder="e.g. Work/Releases" style="flex:1;padding:4px 6px;font-size:11.5px;" />
+              <button id="sim-add-folder" type="button" class="btn btn-sm">Add</button>
+            </div>
+          </div>
+
+          <div style="border-top:1px solid var(--border);padding-top:8px;font-size:11px;color:var(--ink-muted);">
+            <div><strong>Offline Duplicate Thresholds</strong></div>
+            <div class="mono" style="margin-top:3px;">
+              Tier 1 URL: normalized exact<br/>
+              Tier 1 Lexical: Jaccard &gt;= 0.36<br/>
+              Tier 2 Semantic (API): cos &gt;= 0.78
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center: Quick Capture + Live Notes -->
+        <div class="sim-center">
+          <div class="capture-box">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="cap-title" class="input" placeholder="Optional title..." style="flex:1;min-width:160px;" />
+              <select id="cap-folder" aria-label="Target folder" style="width:170px;"></select>
+            </div>
+            <textarea id="cap-content" placeholder="Type or paste a note, URL, CLI snippet (`curl ...`, `npm run ...`), or API key to trigger live Sacred Lock + Tier-1 Duplicate Detection..."></textarea>
+
+            <div id="cap-sacred-banner" class="banner banner-warn" style="display:none;"></div>
+            <div id="cap-dup-banner" class="banner banner-ok" style="display:none;"></div>
+
+            <div class="capture-controls">
+              <div class="inline-group">
+                <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input id="cap-lock" type="checkbox" />
+                  <span>Lock Formatting (Sacred)</span>
+                </label>
+                <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input id="cap-autosort" type="checkbox" checked />
+                  <span>Auto-sort folder</span>
+                </label>
+                <button type="button" id="cap-preset-code" class="btn btn-sm">Try CLI Snippet</button>
+                <button type="button" id="cap-preset-dup" class="btn btn-sm">Try Duplicate URL</button>
+              </div>
+              <button type="button" id="cap-submit" class="btn btn-primary">Drop Note</button>
+            </div>
+          </div>
+
+          <div id="sim-feedback" class="banner" style="display:none;"></div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <div>
+              <strong id="sim-view-title" style="font-size:13px;">All Notes</strong>
+              <span id="sim-note-count" class="count-num" style="margin-left:6px;">0 notes</span>
+            </div>
+            <input id="sim-search" class="input" placeholder="Search simulated workspace..." style="width:220px;padding:4px 8px;font-size:12px;" />
+          </div>
+
+          <div id="sim-notes-grid" class="note-list"></div>
+        </div>
+
+        <!-- Right: Live CLI Terminal Mirror -->
+        <aside class="sim-terminal" aria-label="Live DropKeep CLI Simulator">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-weight:700;color:#f8fafc;">src/cli.ts — Agent Interface</span>
+            <span style="color:#64748b;">--json</span>
+          </div>
+          <div style="color:#94a3b8;font-size:11px;">
+            Mutations here and in the left UI share the exact same in-memory workspace state.
+          </div>
+
+          <div class="term-btn-grid">
+            <button type="button" class="term-btn" data-cli="status --json">status --json</button>
+            <button type="button" class="term-btn" data-cli="folders tree --json">folders tree --json</button>
+            <button type="button" class="term-btn" data-cli="list --locked --json">list --locked --json</button>
+            <button type="button" class="term-btn" data-cli="schema">schema</button>
+            <button type="button" class="term-btn" data-cli="format-locked-test">format (locked test)</button>
+            <button type="button" class="term-btn" data-cli="organize --json">organize --json</button>
+          </div>
+
+          <div style="display:flex;gap:5px;">
+            <input id="cli-input" class="input mono" value="list --json" style="background:#020617;color:#f8fafc;border-color:#334155;font-size:11.5px;" />
+            <button id="cli-run" type="button" class="btn btn-primary btn-sm">Run</button>
+          </div>
+
+          <div id="cli-output" class="term-output"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Honest Engineering Constraints -->
+    <section id="constraints" class="panel" aria-label="Engineering constraints">
+      <div class="panel-head">
+        <div class="panel-title">Verified Engineering Constraints &amp; Boundaries</div>
+        <div class="panel-sub">Observed directly in source files — no unimplemented capabilities claimed.</div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:22%;">Subsystem</th>
+            <th style="width:36%;">Actual Implementation</th>
+            <th style="width:42%;">Constraint / Operational Caveat</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Web Share Target</strong><br/><code>public/manifest.webmanifest</code><br/><code>src/sw.ts</code></td>
+            <td>Intercepts <code>POST /share-target</code> (<code>multipart/form-data</code>) inside the Workbox <code>injectManifest</code> Service Worker, writes <code>ShareTargetPayload</code> to IndexedDB key <code>dropkeep-pending-share-target</code>, and returns HTTP <code>303</code> to <code>/?shared=1</code>.</td>
+            <td>Only fires when installed as an HTTPS PWA on supporting platforms (notably Android Chrome/Chromium). Desktop Safari, Firefox, and plain browser tabs cannot receive OS share intents.</td>
+          </tr>
+          <tr>
+            <td><strong>Google Drive Sync</strong><br/><code>src/lib/googleAuth.ts</code><br/><code>src/lib/driveSync.ts</code></td>
+            <td>Uses Firebase Auth Google provider + GIS OAuth 2.0 with narrowed <code>drive.file</code> scope, reading/writing <code>DropKeep Sync/dropkeep-workspace.json</code> and attachment blobs using tombstone-aware LWW merge by <code>updatedAt</code>.</td>
+            <td>Access tokens are kept strictly in memory (never <code>localStorage</code>/cookies). Token expiry (~55m) requires GIS silent refresh or popup re-auth. Cross-device LWW relies on device clock accuracy.</td>
+          </tr>
+          <tr>
+            <td><strong>AI Format / Organize / Embed</strong><br/><code>server.ts</code> · <code>api/gemini.ts</code><br/><code>functions/api/gemini/[[path]].ts</code></td>
+            <td>Express server and Vercel/Cloudflare edge proxies forward only allowlisted actions: <code>gemini-3.8-flash:generateContent</code> and <code>gemini-embedding-001:embedContent</code> (768-dim L2-normalized), enforcing optional timing-safe <code>DROPKEEP_ACCESS_PIN</code>.</td>
+            <td>Requires online connectivity and server-side <code>GEMINI_API_KEY</code>. Offline clients fall back cleanly to Tier-1 exact-URL and token Jaccard duplicate detection and local capture.</td>
+          </tr>
+          <tr>
+            <td><strong>Agent CLI Mode</strong><br/><code>src/cli.ts</code></td>
+            <td>Node/<code>tsx</code> CLI supporting CRUD, version history/restore, folder trees, multi-app import/export, <code>schema</code> introspection, <code>--json</code> output, and Gemini AI commands.</td>
+            <td>Reads/writes a local portable JSON workspace (<code>.dropkeep/workspace.json</code> or <code>--workspace</code>) rather than reading Chrome's IndexedDB database directly. Round-trips with the web UI via Backup JSON Import/Export.</td>
+          </tr>
+          <tr>
+            <td><strong>Automated Testing</strong><br/><code>package.json</code></td>
+            <td><code>npm run lint</code> runs <code>tsc --noEmit</code>; <code>npm run build</code> executes Vite + <code>vite-plugin-pwa</code> bundling.</td>
+            <td>No Jest/Vitest/Playwright test runner is configured in <code>package.json</code>; verification consists of TypeScript checking, Vite PWA compilation, and CLI smoke tests.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Tabbed Technical Reference -->
+    <section id="architecture" class="panel" aria-label="Codebase technical reference">
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="schema">Data Schema (src/types/note.ts)</button>
+        <button type="button" class="tab-btn" data-tab="importers">Multi-App Importers</button>
+        <button type="button" class="tab-btn" data-tab="cli">CLI Reference (src/cli.ts)</button>
+        <button type="button" class="tab-btn" data-tab="sync">Storage, Sync &amp; Proxy</button>
+      </div>
+
+      <div id="tab-schema" class="tab-pane active">
+        <div class="two-col">
+          <div>
+            <strong style="font-size:12.5px;">Note, FolderItem &amp; Version Snapshot Interfaces</strong>
+            <pre class="code-block">interface Note {
+  id: string;
+  title: string;
+  content: string;
+  folder: string;               // Slash path up to 4 levels, e.g. "Work/Projects"
+  tags: string[];               // Lowercase tags
+  color: 'default' | 'amber' | 'emerald' | 'sky' | 'violet' | 'rose' | 'slate';
+  isPinned: boolean;
+  isArchived: boolean;
+  isLocked: boolean;            // Sacred Lock: blocks AI rewrites &amp; AI merges
+  attachments: Attachment[];
+  relatedNoteIds: string[];
+  history: NoteVersion[];       // Capped at 40 revisions ('manual'|'merge'|'ai-format'|'smart-organize'|'restore')
+  embedding?: number[];         // 768-dim L2-normalized gemini-embedding-001 vector
+  embeddingTextHash?: string;   // SHA-256 32-hex prefix
+  takeoutSourceHash?: string;   // Import deduplication hash
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;    // Tombstone for LWW Drive sync
+}</pre>
+          </div>
+          <div>
+            <strong style="font-size:12.5px;">Sacred Lock Guardrail Enforcement Layers</strong>
+            <table>
+              <thead>
+                <tr><th>Layer</th><th>Protected Operation</th><th>Behavior when <code>isLocked === true</code></th></tr>
+              </thead>
+              <tbody>
+                <tr><td>UI Components</td><td><code>NoteEditorModal.tsx</code>, <code>NoteCard.tsx</code></td><td>Disables "Format with AI" and inline checkbox toggling; displays explicit lock badge.</td></tr>
+                <tr><td>Server API</td><td><code>POST /api/gemini/format</code></td><td>Rejects request with HTTP <code>400</code>: <code>Cannot run AI formatting on an Exact Text Locked note.</code></td></tr>
+                <tr><td>Smart Organize</td><td><code>POST /api/gemini/organize</code> &amp; <code>App.tsx</code></td><td>Strips locked IDs from <code>mergeProposals</code> on both server and client apply handler; folder/tag moves remain allowed.</td></tr>
+                <tr><td>Agent CLI</td><td><code>src/cli.ts format &lt;id&gt;</code></td><td>Exits with code <code>3</code> (<code>LOCKED_NOTE_GUARDRAIL</code>) and structured JSON error.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-importers" class="tab-pane">
+        <table>
+          <thead>
+            <tr>
+              <th>Source App</th>
+              <th>Module</th>
+              <th>Accepted Files</th>
+              <th>Field &amp; Asset Mapping</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Google Keep (Takeout)</strong></td>
+              <td><code>src/lib/takeoutImporter.ts</code> &amp; <code>src/cli.ts</code></td>
+              <td><code>.zip</code>, <code>.json</code></td>
+              <td>Converts <code>listContent</code> to Markdown <code>- [x]</code>/<code>- [ ]</code>, preserves <code>labels</code> (first label becomes folder), appends missing <code>annotations</code> links, maps Keep colors, extracts media attachments into IndexedDB blobs (browser), skips <code>isTrashed</code>, deduplicates via <code>takeoutSourceHash</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>Markdown / Obsidian / Apple Notes</strong></td>
+              <td><code>src/lib/noteImporters.ts</code> &amp; <code>src/cli.ts</code></td>
+              <td><code>.md</code>, <code>.markdown</code>, <code>.txt</code>, <code>.zip</code>, directory</td>
+              <td>Parses YAML frontmatter (<code>title</code>, <code>folder</code>, <code>tags</code>, <code>pinned</code>, <code>archived</code>, <code>locked</code>), extracts inline <code>#tags</code>, and converts relative directories into normalized hierarchical subfolders.</td>
+            </tr>
+            <tr>
+              <td><strong>Evernote</strong></td>
+              <td><code>src/lib/noteImporters.ts</code> &amp; <code>src/cli.ts</code></td>
+              <td><code>.enex</code>, <code>.xml</code></td>
+              <td>Converts ENML markup and <code>&lt;en-todo checked="true"/&gt;</code> tags to Markdown checklists, preserves timestamps and <code>&lt;tag&gt;</code> values, and decodes base64 <code>&lt;resource&gt;</code> attachments into IndexedDB (browser).</td>
+            </tr>
+            <tr>
+              <td><strong>Notion</strong></td>
+              <td><code>src/lib/noteImporters.ts</code> &amp; <code>src/cli.ts</code></td>
+              <td><code>.zip</code>, <code>.csv</code>, <code>.md</code></td>
+              <td>Strips 32-character hex Notion UUID suffixes from titles and folder paths; maps CSV columns (<code>title</code>, <code>content</code>, <code>folder</code>, <code>tags</code>, <code>url</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>DropKeep Backup / CLI</strong></td>
+              <td><code>src/lib/noteImporters.ts</code> &amp; <code>src/cli.ts</code></td>
+              <td><code>.json</code></td>
+              <td>Loads <code>{ app: 'DropKeep', version: 1, folders, notes }</code> snapshots while skipping trashed records and existing note IDs.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="tab-cli" class="tab-pane">
+        <div class="two-col">
+          <div>
+            <strong style="font-size:12.5px;">Command Reference (<code>npm run cli -- &lt;command&gt;</code>)</strong>
+            <pre class="code-block">dropkeep init [--workspace &lt;path&gt;] [--json]
+dropkeep status [--json]
+dropkeep schema
+dropkeep list [--folder Work/Projects] [--tag ops] [--locked] [--query q] [--json]
+dropkeep get &lt;id&gt; [--json]
+dropkeep add --title "Deploy" --content - --lock --auto-sort [--json]
+dropkeep update &lt;id&gt; --append "Follow-up" [--pin|--unpin] [--lock|--unlock] [--json]
+dropkeep history &lt;id&gt; [--json]
+dropkeep restore &lt;id&gt; [--version &lt;verId&gt;] [--json]
+dropkeep delete &lt;id&gt; [--permanent] [--json]
+dropkeep folders list|add|tree [Parent/Child] [--json]
+dropkeep import ./Takeout.zip --format keep [--json]
+dropkeep export ./backup.json [--json]
+dropkeep format &lt;id&gt; [--apply] [--json]
+dropkeep classify &lt;id&gt; [--apply] [--json]
+dropkeep organize [--apply] [--json]</pre>
+          </div>
+          <div>
+            <strong style="font-size:12.5px;">Agent Exit Codes &amp; Conventions</strong>
+            <table>
+              <thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">0</td><td class="mono">OK</td><td>Success; stdout contains formatted JSON when <code>--json</code> is set.</td></tr>
+                <tr><td class="mono">1</td><td class="mono">CLI_ERROR / NOT_FOUND</td><td>Invalid arguments, missing file path, or unknown note ID.</td></tr>
+                <tr><td class="mono">2</td><td class="mono">MISSING_GEMINI_API_KEY</td><td>AI command (<code>format</code>, <code>classify</code>, <code>organize</code>, <code>--auto-sort</code>) invoked without <code>GEMINI_API_KEY</code>.</td></tr>
+                <tr><td class="mono">3</td><td class="mono">LOCKED_NOTE_GUARDRAIL</td><td>Attempted <code>format</code> on a note with <code>isLocked: true</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-sync" class="tab-pane">
+        <div class="two-col">
+          <div>
+            <strong style="font-size:12.5px;">IndexedDB Keys (<code>src/lib/storage.ts</code>)</strong>
+            <table>
+              <thead><tr><th>Key</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">dropkeep-notes-v1</td><td>Array of <code>Note</code> objects including history and embeddings.</td></tr>
+                <tr><td class="mono">dropkeep-folders-v1</td><td>Array of <code>FolderItem</code> hierarchy records with tombstones.</td></tr>
+                <tr><td class="mono">dropkeep-settings-v1</td><td>User preferences (<code>autoSortOnCapture</code>, <code>folderSort</code>, <code>noteSort</code>, <code>theme</code>).</td></tr>
+                <tr><td class="mono">dropkeep-pending-share-target</td><td>Transient Web Share Target queue written by <code>src/sw.ts</code>.</td></tr>
+                <tr><td class="mono">dropkeep-blob:&lt;key&gt;</td><td>Binary attachment <code>Blob</code> storage synced lazily with Drive.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div>
+            <strong style="font-size:12.5px;">Edge &amp; Express Proxy Topology</strong>
+            <pre class="code-block">Client (src/lib/ai.ts)
+  ├── Local Dev / Node:  server.ts (/api/gemini/format|classify-folder|organize|embed)
+  ├── Vercel Edge:       api/gemini.ts + vercel.json rewrite
+  └── Cloudflare Pages:  functions/api/gemini/[[path]].ts
+
+Security Checks:
+  • Optional DROPKEEP_ACCESS_PIN verified via constant-time compare
+  • Upstream allowlist: ONLY gemini-3.8-flash:generateContent
+                        and gemini-embedding-001:embedContent
+  • Client never receives GEMINI_API_KEY</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      // --- Theme toggle ---
+      const htmlEl = document.documentElement;
+      const themeBtn = document.getElementById('theme-toggle');
+      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      if (prefersDark) htmlEl.classList.add('dark');
+      themeBtn.addEventListener('click', () => {
+        htmlEl.classList.toggle('dark');
+      });
+
+      // --- Reference tabs ---
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+          document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+          btn.classList.add('active');
+          document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+        });
+      });
+
+      // --- Exact mirrors of src/lib/heuristics.ts, duplicateDetector.ts & folders.ts ---
+      const URL_REGEX = /\bhttps?:\/\/[^\s<>"'`)\]]+/gi;
+      const STOP_WORDS = new Set([
+        'the','and','for','with','that','this','from','have','your','about',
+        'into','are','was','were','will','can','not','but','all','one','two',
+        'just','like','more','some','when','what','how','why','out','use'
+      ]);
+
+      function normalizeFolderPath(raw) {
+        const cleaned = String(raw || '')
+          .split('/')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 4)
+          .join('/');
+        return cleaned || 'Inbox';
+      }
+
+      function getAncestorPaths(folderPath) {
+        const parts = normalizeFolderPath(folderPath).split('/');
+        const out = [];
+        for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join('/'));
+        return out;
+      }
+
+      function getParentFolder(folderPath) {
+        const parts = normalizeFolderPath(folderPath).split('/');
+        return parts.length <= 1 ? null : parts.slice(0, -1).join('/');
+      }
+
+      function getFolderLeafName(folderPath) {
+        const parts = normalizeFolderPath(folderPath).split('/');
+        return parts[parts.length - 1] || folderPath;
+      }
+
+      function isFolderOrDescendant(noteFolder, targetFolder) {
+        const n = normalizeFolderPath(noteFolder);
+        const t = normalizeFolderPath(targetFolder);
+        return n === t || n.startsWith(t + '/');
+      }
+
+      function looksLikeSacredContent(text) {
+        if (!text || text.trim().length < 6) return { isSacred: false, reason: '' };
+        if (/```[\s\S]*```/.test(text) || /`[^`\n]{8,}`/.test(text)) {
+          return { isSacred: true, reason: 'Code block detected' };
+        }
+        if (/\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[A-Za-z0-9._-]{16,}|-----BEGIN [A-Z ]+-----)\b/.test(text)) {
+          return { isSacred: true, reason: 'Token or key pattern detected' };
+        }
+        if (/^\s*(curl|npm|npx|pnpm|bun|yarn|git|docker|kubectl|ssh|scp|chmod|export|pip|python3?|node)\s+/m.test(text)) {
+          return { isSacred: true, reason: 'CLI command detected' };
+        }
+        if (/^\s*[{[][\s\S]{15,}[}\]]\s*$/.test(text.trim())) {
+          return { isSacred: true, reason: 'Structured JSON detected' };
+        }
+        return { isSacred: false, reason: '' };
+      }
+
+      function extractUrls(text) {
+        const matches = text.match(URL_REGEX) || [];
+        const out = new Set();
+        for (const raw of matches) {
+          const cleaned = raw.replace(/[.,;:!?]+$/, '');
+          try {
+            const u = new URL(cleaned);
+            if (u.protocol === 'http:' || u.protocol === 'https:') out.add(u.toString());
+          } catch {}
+        }
+        return Array.from(out);
+      }
+
+      function normalizeUrlForMatch(urlStr) {
+        try {
+          const u = new URL(urlStr);
+          return (u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/+$/, '') + u.search).toLowerCase();
+        } catch {
+          return urlStr.trim().toLowerCase();
+        }
+      }
+
+      function tokenize(text) {
+        return new Set(
+          text.toLowerCase()
+            .replace(/https?:\/\/\S+/g, ' ')
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter((w) => w.length >= 3 && !STOP_WORDS.has(w))
+        );
+      }
+
+      function findTier1Duplicate(title, content, notes, excluded) {
+        const combined = (title + '\n' + content).trim();
+        if (combined.length < 6) return null;
+        const active = notes.filter((n) => !n.deletedAt && !n.isArchived && !excluded.has(n.id));
+        const draftUrls = extractUrls(combined).map(normalizeUrlForMatch);
+
+        if (draftUrls.length > 0) {
+          for (const note of active) {
+            const noteUrls = new Set(extractUrls(note.title + '\n' + note.content).map(normalizeUrlForMatch));
+            const matched = draftUrls.filter((u) => noteUrls.has(u));
+            if (matched.length > 0) return { note, score: 1, tier: 'exact-url', matchedUrls: matched };
+          }
+        }
+
+        const draftTokens = tokenize(combined);
+        if (draftTokens.size < 3) return null;
+        let best = null;
+        let bestScore = 0;
+        for (const note of active) {
+          const noteTokens = tokenize(note.title + '\n' + note.content);
+          let inter = 0;
+          for (const t of draftTokens) if (noteTokens.has(t)) inter++;
+          const union = draftTokens.size + noteTokens.size - inter;
+          const score = union === 0 ? 0 : inter / union;
+          if (score >= 0.36 && score > bestScore) {
+            bestScore = score;
+            best = note;
+          }
+        }
+        return best ? { note: best, score: bestScore, tier: 'lexical' } : null;
+      }
+
+      // Deterministic offline subfolder heuristic (mirrors AI router intent in simulator)
+      function simulateAutoSortFolder(title, content) {
+        const hay = (title + ' ' + content).toLowerCase();
+        if (/(kubectl|docker|nginx|postgres|api|deploy|vite|react|ts|git )/.test(hay)) return 'Work/Engineering';
+        if (/(grocery|milk|eggs|errand|shopping|recipe|dinner)/.test(hay)) return 'Personal/Errands';
+        if (/(flight|hotel|itinerary|passport|trip)/.test(hay)) return 'Personal/Travel';
+        if (/(invoice|budget|tax|sprint|roadmap|meeting)/.test(hay)) return 'Work/Projects';
+        if (/(docs|reference|cheat|snippet|curl )/.test(hay)) return 'Reference/Snippets';
+        return 'Inbox';
+      }
+
+      // --- Initial Workspace State ---
+      function makeSeedState() {
+        const now = Date.now();
+        return {
+          folders: [
+            { id: 'folder-inbox', name: 'Inbox', createdAt: now - 500000, updatedAt: now - 500000 },
+            { id: 'folder-work', name: 'Work', createdAt: now - 400000, updatedAt: now - 400000 },
+            { id: 'folder-work-eng', name: 'Work/Engineering', createdAt: now - 350000, updatedAt: now - 350000 },
+            { id: 'folder-work-proj', name: 'Work/Projects', createdAt: now - 300000, updatedAt: now - 300000 },
+            { id: 'folder-personal', name: 'Personal', createdAt: now - 200000, updatedAt: now - 200000 },
+            { id: 'folder-personal-err', name: 'Personal/Errands', createdAt: now - 150000, updatedAt: now - 150000 },
+            { id: 'folder-ref', name: 'Reference', createdAt: now - 100000, updatedAt: now - 100000 },
+          ],
+          notes: [
+            {
+              id: 'note-101',
+              title: 'Edge Proxy Rollout Commands',
+              content: 'kubectl rollout restart deployment/dropkeep-web -n prod\nhttps://developers.google.com/drive/api/guides/about-sdk',
+              folder: 'Work/Engineering',
+              tags: ['k8s', 'ops'],
+              isPinned: true,
+              isArchived: false,
+              isLocked: true,
+              history: [],
+              createdAt: now - 1800000,
+              updatedAt: now - 300000,
+              deletedAt: null
+            },
+            {
+              id: 'note-102',
+              title: 'Weekend Prep',
+              content: '- [x] Export Google Keep Takeout zip\n- [ ] Test PWA share-target on Android\n- [ ] Verify Drive LWW merge tombstone behavior',
+              folder: 'Personal/Errands',
+              tags: ['qa', 'pwa'],
+              isPinned: false,
+              isArchived: false,
+              isLocked: false,
+              history: [],
+              createdAt: now - 1200000,
+              updatedAt: now - 120000,
+              deletedAt: null
+            },
+            {
+              id: 'note-103',
+              title: 'Release Checklist Draft',
+              content: 'check tsc --noEmit and run vite build before deploying docs pages workflow',
+              folder: 'Inbox',
+              tags: ['release'],
+              isPinned: false,
+              isArchived: false,
+              isLocked: false,
+              history: [],
+              createdAt: now - 600000,
+              updatedAt: now - 60000,
+              deletedAt: null
+            }
+          ]
+        };
+      }
+
+      let state = makeSeedState();
+      let selectedFilter = { type: 'all' };
+      let folderSort = 'alpha';
+      let dismissedDupIds = new Set();
+
+      function ensureFolders(paths) {
+        const existing = new Map(state.folders.map((f) => [normalizeFolderPath(f.name).toLowerCase(), f]));
+        const now = Date.now();
+        for (const raw of paths) {
+          for (const anc of getAncestorPaths(raw)) {
+            const key = anc.toLowerCase();
+            if (!existing.has(key)) {
+              const item = { id: 'folder-' + now + '-' + Math.random().toString(36).slice(2, 6), name: anc, createdAt: now, updatedAt: now };
+              existing.set(key, item);
+              state.folders.push(item);
+            }
+          }
+        }
+      }
+
+      function buildTree() {
+        const activeNotes = state.notes.filter((n) => !n.deletedAt && !n.isArchived);
+        const allPaths = new Set();
+        state.folders.filter((f) => !f.deletedAt).forEach((f) => getAncestorPaths(f.name).forEach((a) => allPaths.add(a)));
+        activeNotes.forEach((n) => getAncestorPaths(n.folder).forEach((a) => allPaths.add(a)));
+
+        const counts = new Map();
+        const latest = new Map();
+        for (const n of activeNotes) {
+          const p = normalizeFolderPath(n.folder);
+          counts.set(p, (counts.get(p) || 0) + 1);
+          getAncestorPaths(p).forEach((a) => latest.set(a, Math.max(latest.get(a) || 0, n.updatedAt)));
+        }
+
+        const nodes = new Map();
+        for (const p of allPaths) {
+          nodes.set(p, { path: p, name: getFolderLeafName(p), depth: p.split('/').length - 1, direct: counts.get(p) || 0, total: 0, latest: latest.get(p) || 0, children: [] });
+        }
+        const roots = [];
+        for (const node of nodes.values()) {
+          const par = getParentFolder(node.path);
+          if (par && nodes.has(par)) nodes.get(par).children.push(node);
+          else roots.push(node);
+        }
+        const rollup = (n) => {
+          let s = n.direct;
+          for (const c of n.children) s += rollup(c);
+          n.total = s;
+          return s;
+        };
+        roots.forEach(rollup);
+        const sortArr = (arr) => {
+          arr.sort((a, b) => {
+            if (a.path === 'Inbox') return -1;
+            if (b.path === 'Inbox') return 1;
+            if (folderSort === 'count' && b.total !== a.total) return b.total - a.total;
+            if (folderSort === 'recent' && b.latest !== a.latest) return b.latest - a.latest;
+            return a.name.localeCompare(b.name);
+          });
+          arr.forEach((n) => sortArr(n.children));
+        };
+        sortArr(roots);
+        return roots;
+      }
+
+      // DOM Refs
+      const treeEl = document.getElementById('sim-folder-tree');
+      const capFolderEl = document.getElementById('cap-folder');
+      const capTitleEl = document.getElementById('cap-title');
+      const capContentEl = document.getElementById('cap-content');
+      const capLockEl = document.getElementById('cap-lock');
+      const capAutoSortEl = document.getElementById('cap-autosort');
+      const sacredBannerEl = document.getElementById('cap-sacred-banner');
+      const dupBannerEl = document.getElementById('cap-dup-banner');
+      const feedbackEl = document.getElementById('sim-feedback');
+      const notesGridEl = document.getElementById('sim-notes-grid');
+      const viewTitleEl = document.getElementById('sim-view-title');
+      const noteCountEl = document.getElementById('sim-note-count');
+      const searchEl = document.getElementById('sim-search');
+      const cliOutEl = document.getElementById('cli-output');
+      const cliInputEl = document.getElementById('cli-input');
+
+      function showFeedback(msg, kind) {
+        feedbackEl.className = 'banner ' + (kind === 'danger' ? 'banner-danger' : kind === 'warn' ? 'banner-warn' : 'banner-ok');
+        feedbackEl.textContent = msg;
+        feedbackEl.style.display = 'flex';
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function evaluateCaptureSignals() {
+        const title = capTitleEl.value;
+        const content = capContentEl.value;
+        const sacred = looksLikeSacredContent(content);
+        if (sacred.isSacred) {
+          sacredBannerEl.style.display = 'flex';
+          sacredBannerEl.innerHTML = '<span><strong>Sacred Hint:</strong> ' + escapeHtml(sacred.reason) + '</span>' +
+            (capLockEl.checked ? '<span class="mono">isLocked=true</span>' : '<button type="button" id="btn-enable-sacred" class="btn btn-warn btn-sm">Enable Lock</button>');
+          const lockBtn = document.getElementById('btn-enable-sacred');
+          if (lockBtn) lockBtn.onclick = () => { capLockEl.checked = true; evaluateCaptureSignals(); };
+        } else {
+          sacredBannerEl.style.display = 'none';
+        }
+
+        const dup = findTier1Duplicate(title, content, state.notes, dismissedDupIds);
+        if (dup) {
+          const reason = dup.tier === 'exact-url'
+            ? 'Exact URL match (' + escapeHtml(dup.matchedUrls[0]) + ')'
+            : 'Lexical Jaccard similarity (' + Math.round(dup.score * 100) + '%)';
+          dupBannerEl.style.display = 'flex';
+          dupBannerEl.innerHTML =
+            '<span><strong>Similar note found:</strong> ' + escapeHtml(dup.note.title || 'Untitled') + ' — ' + reason + '</span>' +
+            '<span class="inline-group">' +
+              '<button type="button" id="btn-merge-dup" class="btn btn-primary btn-sm">Merge into existing note</button>' +
+              '<button type="button" id="btn-skip-dup" class="btn btn-sm">Keep separate</button>' +
+            '</span>';
+          document.getElementById('btn-merge-dup').onclick = () => {
+            const target = state.notes.find((n) => n.id === dup.note.id);
+            if (!target) return;
+            target.history.unshift({ id: 'ver-' + Date.now(), title: target.title, content: target.content, timestamp: Date.now(), reason: 'merge' });
+            const add = [title.trim(), content.trim()].filter(Boolean).join('\n');
+            target.content = target.content ? target.content.trimEnd() + '\n\n' + add : add;
+            target.updatedAt = Date.now();
+            capTitleEl.value = '';
+            capContentEl.value = '';
+            dismissedDupIds.clear();
+            showFeedback('Merged into "' + (target.title || target.id) + '" — original snapshot saved to version history.', 'ok');
+            renderAll();
+          };
+          document.getElementById('btn-skip-dup').onclick = () => {
+            dismissedDupIds.add(dup.note.id);
+            evaluateCaptureSignals();
+          };
+        } else {
+          dupBannerEl.style.display = 'none';
+        }
+      }
+
+      function renderFolderTree() {
+        const activeNotes = state.notes.filter((n) => !n.deletedAt && !n.isArchived);
+        const roots = buildTree();
+        const parts = [];
+        parts.push('<button type="button" class="tree-btn ' + (selectedFilter.type === 'all' ? 'active' : '') + '" data-filter="all"><span>All Notes</span><span class="count-num">' + activeNotes.length + '</span></button>');
+
+        const walk = (node) => {
+          const isAct = selectedFilter.type === 'folder' && selectedFilter.folder === node.path;
+          const pad = 7 + node.depth * 14;
+          parts.push('<button type="button" class="tree-btn ' + (isAct ? 'active' : '') + '" style="padding-left:' + pad + 'px" data-folder="' + escapeHtml(node.path) + '"><span>' + escapeHtml(node.name) + '</span><span class="count-num">' + node.total + '</span></button>');
+          node.children.forEach(walk);
+        };
+        roots.forEach(walk);
+        treeEl.innerHTML = parts.join('');
+
+        treeEl.querySelectorAll('[data-filter="all"]').forEach((b) => b.addEventListener('click', () => { selectedFilter = { type: 'all' }; renderAll(); }));
+        treeEl.querySelectorAll('[data-folder]').forEach((b) => b.addEventListener('click', () => { selectedFilter = { type: 'folder', folder: b.dataset.folder }; renderAll(); }));
+
+        const curFolderVal = capFolderEl.value || 'Inbox';
+        const folderList = state.folders.filter((f) => !f.deletedAt).map((f) => normalizeFolderPath(f.name)).sort();
+        capFolderEl.innerHTML = folderList.map((f) => '<option value="' + escapeHtml(f) + '">' + escapeHtml(f) + '</option>').join('');
+        if (folderList.includes(curFolderVal)) capFolderEl.value = curFolderVal;
+      }
+
+      function renderNotes() {
+        const q = searchEl.value.trim().toLowerCase();
+        const filtered = state.notes.filter((n) => {
+          if (n.deletedAt || n.isArchived) return false;
+          if (selectedFilter.type === 'folder' && !isFolderOrDescendant(n.folder, selectedFilter.folder)) return false;
+          if (!q) return true;
+          return (n.title + '\n' + n.content + '\n' + n.folder + '\n' + n.tags.join(' ')).toLowerCase().includes(q);
+        }).sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.updatedAt - a.updatedAt);
+
+        viewTitleEl.textContent = selectedFilter.type === 'folder' ? selectedFilter.folder : 'All Notes';
+        noteCountEl.textContent = filtered.length + (filtered.length === 1 ? ' note' : ' notes');
+
+        if (filtered.length === 0) {
+          notesGridEl.innerHTML = '<div style="grid-column:1/-1;border:1px dashed var(--border);border-radius:6px;padding:24px;text-align:center;color:var(--ink-faint);">No notes match the current filter.</div>';
+          return;
+        }
+
+        notesGridEl.innerHTML = filtered.map((n) => {
+          const linesHtml = n.content.split('\n').map((line, idx) => {
+            const m = /^\s*-\s+\[([ xX])\]\s+(.*)$/.exec(line);
+            if (m) {
+              const checked = m[1].toLowerCase() === 'x';
+              return '<label class="chk-row"><input type="checkbox" data-chk-note="' + escapeHtml(n.id) + '" data-chk-line="' + idx + '" ' + (checked ? 'checked' : '') + (n.isLocked ? ' disabled' : '') + '/><span class="' + (checked ? 'chk-done' : '') + '">' + escapeHtml(m[2]) + '</span></label>';
+            }
+            return '<div>' + escapeHtml(line) + '</div>';
+          }).join('');
+
+          const metaBits = [n.folder];
+          if (n.isPinned) metaBits.push('Pinned');
+          if (n.isLocked) metaBits.push('SACRED LOCKED');
+          if (n.history.length > 0) metaBits.push(n.history.length + ' ver');
+          if (n.tags.length > 0) metaBits.push(n.tags.map((t) => '#' + t).join(' '));
+
+          return '<article class="note-card ' + (n.isLocked ? 'locked' : '') + '">' +
+            '<div class="note-title"><span>' + escapeHtml(n.title || 'Untitled Note') + '</span></div>' +
+            '<div class="note-meta">' + escapeHtml(metaBits.join(' · ')) + '</div>' +
+            '<div class="note-body">' + linesHtml + '</div>' +
+            '<div class="note-actions">' +
+              '<button type="button" class="btn btn-sm" data-act-format="' + escapeHtml(n.id) + '">AI Format</button>' +
+              '<button type="button" class="btn btn-sm" data-act-lock="' + escapeHtml(n.id) + '">' + (n.isLocked ? 'Unlock' : 'Lock') + '</button>' +
+              (n.history.length > 0 ? '<button type="button" class="btn btn-sm" data-act-restore="' + escapeHtml(n.id) + '">Restore v' + n.history.length + '</button>' : '') +
+            '</div>' +
+          '</article>';
+        }).join('');
+
+        notesGridEl.querySelectorAll('[data-chk-note]').forEach((cb) => {
+          cb.addEventListener('change', () => {
+            const target = state.notes.find((x) => x.id === cb.dataset.chkNote);
+            if (!target || target.isLocked) return;
+            const lines = target.content.split('\n');
+            const i = Number(cb.dataset.chkLine);
+            lines[i] = lines[i].replace(/^(\s*-\s+\[)([ xX])(\]\s+.*)$/, (_, p, s, post) => p + (s.toLowerCase() === 'x' ? ' ' : 'x') + post);
+            target.content = lines.join('\n');
+            target.updatedAt = Date.now();
+            renderAll();
+          });
+        });
+
+        notesGridEl.querySelectorAll('[data-act-lock]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = state.notes.find((x) => x.id === btn.dataset.actLock);
+            if (!target) return;
+            target.isLocked = !target.isLocked;
+            target.updatedAt = Date.now();
+            showFeedback((target.title || target.id) + ' is now ' + (target.isLocked ? 'Sacred Locked.' : 'unlocked.'), target.isLocked ? 'warn' : 'ok');
+            renderAll();
+          });
+        });
+
+        notesGridEl.querySelectorAll('[data-act-format]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = state.notes.find((x) => x.id === btn.dataset.actFormat);
+            if (!target) return;
+            if (target.isLocked) {
+              showFeedback('Guardrail HTTP 400: Cannot run AI formatting on an Exact Text Locked note (' + target.id + ').', 'danger');
+              return;
+            }
+            target.history.unshift({ id: 'ver-' + Date.now(), title: target.title, content: target.content, timestamp: Date.now(), reason: 'ai-format' });
+            const formatted = target.content
+              .split(/\n+/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .map((l) => (l.startsWith('- ') || l.startsWith('#') ? l : '- [ ] ' + l))
+              .join('\n');
+            target.content = '## Summary & Actions\n' + formatted;
+            target.folder = simulateAutoSortFolder(target.title, target.content);
+            ensureFolders([target.folder]);
+            target.updatedAt = Date.now();
+            showFeedback('AI-formatted "' + (target.title || target.id) + '" -> [' + target.folder + '] (original saved to History).', 'ok');
+            renderAll();
+          });
+        });
+
+        notesGridEl.querySelectorAll('[data-act-restore]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = state.notes.find((x) => x.id === btn.dataset.actRestore);
+            if (!target || target.history.length === 0) return;
+            const prev = target.history.shift();
+            target.title = prev.title;
+            target.content = prev.content;
+            target.updatedAt = Date.now();
+            showFeedback('Restored version snapshot (' + prev.reason + ') on ' + target.id + '.', 'ok');
+            renderAll();
+          });
+        });
+      }
+
+      // --- CLI Simulator ---
+      function runCliCommand(rawCmd) {
+        const cmd = rawCmd.trim();
+        cliInputEl.value = cmd;
+        let out;
+
+        if (cmd === 'schema') {
+          out = {
+            cli: 'dropkeep',
+            defaultWorkspace: '.dropkeep/workspace.json',
+            guardrails: { isLocked: 'Blocks AI text rewrites (format) and AI merges (organize).' },
+            commands: ['init', 'status', 'schema', 'list', 'get', 'add', 'update', 'delete', 'restore', 'history', 'folders', 'import', 'export', 'format', 'classify', 'organize']
+          };
+        } else if (cmd.startsWith('status')) {
+          const active = state.notes.filter((n) => !n.deletedAt && !n.isArchived);
+          out = {
+            ok: true,
+            workspace: '(browser-simulator)',
+            activeNotes: active.length,
+            pinnedNotes: active.filter((n) => n.isPinned).length,
+            lockedNotes: active.filter((n) => n.isLocked).length,
+            folders: state.folders.map((f) => f.name)
+          };
+        } else if (cmd.startsWith('folders')) {
+          out = { ok: true, tree: buildTree() };
+        } else if (cmd === 'format-locked-test' || /^format\s+note-101/.test(cmd)) {
+          const lockedNote = state.notes.find((n) => n.isLocked);
+          out = lockedNote
+            ? { ok: false, exitCode: 3, code: 'LOCKED_NOTE_GUARDRAIL', error: 'Note "' + lockedNote.id + '" has Sacred Lock enabled (isLocked=true).' }
+            : { ok: false, error: 'No locked note currently in workspace.' };
+        } else if (cmd.startsWith('organize')) {
+          const active = state.notes.filter((n) => !n.deletedAt && !n.isArchived);
+          const lockedIds = new Set(active.filter((n) => n.isLocked).map((n) => n.id));
+          out = {
+            ok: true,
+            applied: false,
+            plan: {
+              folderMoves: active.filter((n) => n.folder === 'Inbox').map((n) => ({
+                noteId: n.id,
+                suggestedFolder: simulateAutoSortFolder(n.title, n.content),
+                isLocked: lockedIds.has(n.id)
+              })),
+              mergeProposals: [],
+              lockedExcludedFromMerge: Array.from(lockedIds)
+            }
+          };
+        } else if (cmd.startsWith('add ')) {
+          const titleM = /--title\s+"([^"]+)"/.exec(cmd);
+          const contentM = /--content\s+"([^"]+)"/.exec(cmd);
+          const isLock = cmd.includes('--lock');
+          const title = titleM ? titleM[1] : 'CLI Captured Note';
+          const content = contentM ? contentM[1] : 'Captured via simulated CLI';
+          const folder = cmd.includes('--auto-sort') ? simulateAutoSortFolder(title, content) : 'Inbox';
+          ensureFolders([folder]);
+          const note = {
+            id: 'note-' + Date.now().toString().slice(-5),
+            title,
+            content,
+            folder,
+            tags: ['cli'],
+            isPinned: cmd.includes('--pin'),
+            isArchived: false,
+            isLocked: isLock,
+            history: [],
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            deletedAt: null
+          };
+          state.notes.unshift(note);
+          renderAll();
+          out = { ok: true, note, sacredHeuristic: looksLikeSacredContent(content) };
+        } else if (cmd.startsWith('list')) {
+          const onlyLocked = cmd.includes('--locked');
+          const notes = state.notes.filter((n) => !n.deletedAt && (!onlyLocked || n.isLocked));
+          out = { ok: true, count: notes.length, notes: notes.map((n) => ({ id: n.id, title: n.title, folder: n.folder, isLocked: n.isLocked, isPinned: n.isPinned, tags: n.tags })) };
+        } else {
+          out = { ok: false, code: 'SIM_UNSUPPORTED', hint: 'Try: status --json | list --locked --json | folders tree --json | add --title "Test" --content "curl -s https://example.com" --lock --auto-sort | format-locked-test | organize --json | schema' };
+        }
+
+        cliOutEl.textContent = '$ npm run cli -- ' + cmd + '\n' + JSON.stringify(out, null, 2);
+      }
+
+      function renderAll() {
+        renderFolderTree();
+        renderNotes();
+        evaluateCaptureSignals();
+      }
+
+      // Event Listeners
+      capTitleEl.addEventListener('input', evaluateCaptureSignals);
+      capContentEl.addEventListener('input', evaluateCaptureSignals);
+      searchEl.addEventListener('input', renderNotes);
+      document.getElementById('sim-folder-sort').addEventListener('change', (e) => {
+        folderSort = e.target.value;
+        renderFolderTree();
+      });
+
+      document.getElementById('sim-add-folder').addEventListener('click', () => {
+        const input = document.getElementById('sim-new-folder');
+        const path = normalizeFolderPath(input.value);
+        if (!path) return;
+        ensureFolders([path]);
+        input.value = '';
+        selectedFilter = { type: 'folder', folder: path };
+        renderAll();
+      });
+
+      document.getElementById('cap-preset-code').addEventListener('click', () => {
+        capTitleEl.value = 'Rotate Staging Token';
+        capContentEl.value = 'export TOKEN="Bearer demo_token_example_1234567890"\ncurl -X POST https://api.example.com/health';
+        evaluateCaptureSignals();
+      });
+
+      document.getElementById('cap-preset-dup').addEventListener('click', () => {
+        capTitleEl.value = 'Drive API Docs Reference';
+        capContentEl.value = 'Check https://developers.google.com/drive/api/guides/about-sdk for drive.file scope details';
+        dismissedDupIds.clear();
+        evaluateCaptureSignals();
+      });
+
+      document.getElementById('cap-submit').addEventListener('click', () => {
+        const title = capTitleEl.value.trim();
+        const content = capContentEl.value.trim();
+        if (!title && !content) return;
+        let folder = normalizeFolderPath(capFolderEl.value || 'Inbox');
+        if (capAutoSortEl.checked && folder === 'Inbox') {
+          folder = simulateAutoSortFolder(title, content);
+        }
+        ensureFolders([folder]);
+        const note = {
+          id: 'note-' + Date.now().toString().slice(-5),
+          title,
+          content,
+          folder,
+          tags: [],
+          isPinned: false,
+          isArchived: false,
+          isLocked: capLockEl.checked,
+          history: [],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          deletedAt: null
+        };
+        state.notes.unshift(note);
+        capTitleEl.value = '';
+        capContentEl.value = '';
+        capLockEl.checked = false;
+        dismissedDupIds.clear();
+        showFeedback('Saved note into [' + folder + ']' + (note.isLocked ? ' (Sacred Locked).' : '.'), 'ok');
+        renderAll();
+        runCliCommand('status --json');
+      });
+
+      document.getElementById('sim-import-keep').addEventListener('click', () => {
+        const sampleKeep = {
+          title: 'Keep Groceries & Hardware',
+          labels: [{ name: 'Personal/Errands' }],
+          listContent: [
+            { text: 'USB-C NVMe enclosure', isChecked: true },
+            { text: 'Cat6 patch cables', isChecked: false }
+          ],
+          isPinned: false
+        };
+        const content = sampleKeep.listContent.map((i) => (i.isChecked ? '- [x] ' : '- [ ] ') + i.text).join('\n');
+        const folder = normalizeFolderPath(sampleKeep.labels[0].name);
+        ensureFolders([folder]);
+        state.notes.unshift({
+          id: 'note-keep-' + Date.now().toString().slice(-4),
+          title: sampleKeep.title,
+          content,
+          folder,
+          tags: ['personal/errands'],
+          isPinned: false,
+          isArchived: false,
+          isLocked: false,
+          history: [],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          deletedAt: null
+        });
+        showFeedback('Imported Google Keep JSON checklist into [' + folder + '].', 'ok');
+        renderAll();
+      });
+
+      document.getElementById('sim-import-md').addEventListener('click', () => {
+        const folder = normalizeFolderPath('Reference/Architecture');
+        ensureFolders([folder]);
+        state.notes.unshift({
+          id: 'note-md-' + Date.now().toString().slice(-4),
+          title: 'SQLite & IDB Sync Pattern',
+          content: 'Parsed YAML frontmatter folder + #offline-first #lww tags.',
+          folder,
+          tags: ['offline-first', 'lww'],
+          isPinned: false,
+          isArchived: false,
+          isLocked: false,
+          history: [],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          deletedAt: null
+        });
+        showFeedback('Imported Obsidian/Markdown note with subfolder [' + folder + '] and YAML tags.', 'ok');
+        renderAll();
+      });
+
+      document.getElementById('sim-import-enex').addEventListener('click', () => {
+        const folder = 'Evernote Import';
+        ensureFolders([folder]);
+        state.notes.unshift({
+          id: 'note-enex-' + Date.now().toString().slice(-4),
+          title: 'Server Migration Checklist (ENEX)',
+          content: '- [x] Backup PostgreSQL dump\n- [ ] Update DNS TTL',
+          folder,
+          tags: ['ops', 'evernote'],
+          isPinned: false,
+          isArchived: false,
+          isLocked: false,
+          history: [],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          deletedAt: null
+        });
+        showFeedback('Parsed Evernote .enex XML (<en-todo> converted to Markdown checklist).', 'ok');
+        renderAll();
+      });
+
+      document.getElementById('sim-reset').addEventListener('click', () => {
+        state = makeSeedState();
+        selectedFilter = { type: 'all' };
+        dismissedDupIds.clear();
+        feedbackEl.style.display = 'none';
+        renderAll();
+        runCliCommand('status --json');
+      });
+
+      document.querySelectorAll('.term-btn').forEach((btn) => {
+        btn.addEventListener('click', () => runCliCommand(btn.dataset.cli));
+      });
+      document.getElementById('cli-run').addEventListener('click', () => runCliCommand(cliInputEl.value));
+      cliInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') runCliCommand(cliInputEl.value);
+      });
+
+      // Boot
+      renderAll();
+      runCliCommand('status --json');
+    })();
+  </script>
+</body>
+</html>

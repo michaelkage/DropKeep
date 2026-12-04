@@ -10,15 +10,17 @@ interface Props {
   disabled?: boolean;
   title: string;
   onApplyTemplate: (title: string, content: string) => void;
+  onNavigateMatch: (start: number, end: number) => void;
 }
 
-export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, title, onApplyTemplate, disabled = false }) => {
+export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, title, onApplyTemplate, onNavigateMatch, disabled = false }) => {
   const [find, setFind] = useState('');
   const [replacement, setReplacement] = useState('');
   const [candidate, setCandidate] = useState('');
   const [duplicatePrompt, setDuplicatePrompt] = useState<string | null>(null);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [showFind, setShowFind] = useState(false);
+  const [activeMatch, setActiveMatch] = useState(0);
   const [templates, setTemplates] = useState<NoteTemplate[]>([]);
   const [templateBusy, setTemplateBusy] = useState(false);
   useEffect(() => { let active = true; void loadNoteTemplates().then((items) => { if (active) setTemplates(items); }); return () => { active = false; }; }, []);
@@ -30,6 +32,17 @@ export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, l
     finally { setTemplateBusy(false); }
   };
   const matches = useMemo(() => findTextMatches(content, find, caseSensitive), [content, find, caseSensitive]);
+  useEffect(() => { setActiveMatch(0); }, [find, content, caseSensitive]);
+  useEffect(() => {
+    const handleFindShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setShowFind(true);
+      }
+    };
+    window.addEventListener('keydown', handleFindShortcut);
+    return () => window.removeEventListener('keydown', handleFindShortcut);
+  }, []);
   const convert = () => {
     const isChecklist = content.split('\n').some((line) => /^\s*-\s+\[[ xX]\]\s+/.test(line));
     onContentChange(isChecklist ? checklistToText(content) : textToChecklist(content));
@@ -49,7 +62,7 @@ export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, l
       onContentChange(replaceText(content, find, replacement, caseSensitive).content);
       return;
     }
-    const match = matches[0];
+    const match = matches[activeMatch];
     if (match) onContentChange(content.slice(0, match.start) + replacement + content.slice(match.end));
   };
   return (
@@ -84,12 +97,14 @@ export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, l
           <label className="space-y-1 text-xs"><span>Find</span><input value={find} onChange={(event) => setFind(event.target.value)} className="w-full rounded-lg border bg-transparent px-2 py-2" /></label>
           <label className="space-y-1 text-xs"><span>Replace with</span><input value={replacement} onChange={(event) => setReplacement(event.target.value)} className="w-full rounded-lg border bg-transparent px-2 py-2" /></label>
           <div className="flex items-end gap-1">
+            <button type="button" onClick={() => { const index = (activeMatch - 1 + matches.length) % matches.length; setActiveMatch(index); const match = matches[index]; if (match) onNavigateMatch(match.start, match.end); }} disabled={!matches.length} className="rounded-lg border px-2 py-2 text-xs disabled:opacity-40" aria-label="Previous match">Prev</button>
+            <button type="button" onClick={() => { const index = (activeMatch + 1) % matches.length; setActiveMatch(index); const match = matches[index]; if (match) onNavigateMatch(match.start, match.end); }} disabled={!matches.length} className="rounded-lg border px-2 py-2 text-xs disabled:opacity-40" aria-label="Next match">Next</button>
             <button type="button" onClick={() => applyReplace(false)} disabled={!matches.length} className="rounded-lg border px-2 py-2 text-xs disabled:opacity-40">Replace</button>
             <button type="button" onClick={() => applyReplace(true)} disabled={!matches.length} className="rounded-lg border px-2 py-2 text-xs disabled:opacity-40">All</button>
           </div>
           <div className="flex items-center justify-between text-xs text-slate-500 sm:col-span-3">
             <label className="inline-flex items-center gap-2"><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} /> Match case</label>
-            <span>{matches.length} {matches.length === 1 ? 'match' : 'matches'}</span>
+            <span>{matches.length ? activeMatch + 1 : 0} / {matches.length} matches</span>
           </div>
         </div>
       )}

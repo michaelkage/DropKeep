@@ -58,7 +58,7 @@ describe('structured search filters', () => {
   it('combines structured filters with free-text matching', () => {
     const matching = makeNote({ id: 'match', title: 'Release plan', isPinned: true });
     const unpinned = makeNote({ id: 'other', title: 'Release plan', isPinned: false });
-    const unrelated = makeNote({ id: 'unrelated', title: 'Meeting notes', isPinned: true });
+    const unrelated = makeNote({ id: 'unrelated', title: 'Meeting notes', content: 'Discuss the venue', isPinned: true });
     expect(searchNotesHybrid({ notes: [matching, unpinned, unrelated], rawQuery: 'release is:pinned' }).map((hit) => hit.note.id)).toEqual(['match']);
   });
 });

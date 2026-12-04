@@ -8,7 +8,12 @@ export interface ParsedSearchQuery {
   isLocked?: boolean;
   isPinned?: boolean;
   isEncrypted?: boolean;
+  isLocalOnly?: boolean;
   hasFile?: boolean;
+  hasUrl?: boolean;
+  hasAudio?: boolean;
+  hasImage?: boolean;
+  hasChecklist?: boolean;
   beforeTs?: number;
   afterTs?: number;
   phrases: string[];
@@ -71,8 +76,18 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
       parsed.isPinned = true;
     } else if (lower === 'is:encrypted') {
       parsed.isEncrypted = true;
+    } else if (lower === 'is:local' || lower === 'is:local-only') {
+      parsed.isLocalOnly = true;
     } else if (lower === 'has:file' || lower === 'has:attachment') {
       parsed.hasFile = true;
+    } else if (lower === 'has:url') {
+      parsed.hasUrl = true;
+    } else if (lower === 'has:audio') {
+      parsed.hasAudio = true;
+    } else if (lower === 'has:image') {
+      parsed.hasImage = true;
+    } else if (lower === 'type:checklist') {
+      parsed.hasChecklist = true;
     } else if (lower.startsWith('before:') && tok.length > 7) {
       parsed.beforeTs = parseDateFilter(tok.slice(7));
     } else if (lower.startsWith('after:') && tok.length > 6) {
@@ -101,7 +116,12 @@ export function searchNotesHybrid(params: {
     q.isLocked !== undefined ||
     q.isPinned !== undefined ||
     q.isEncrypted !== undefined ||
+    q.isLocalOnly !== undefined ||
     q.hasFile !== undefined ||
+    q.hasUrl !== undefined ||
+    q.hasAudio !== undefined ||
+    q.hasImage !== undefined ||
+    q.hasChecklist !== undefined ||
     q.beforeTs !== undefined ||
     q.afterTs !== undefined;
 
@@ -137,7 +157,13 @@ export function searchNotesHybrid(params: {
     if (q.isLocked !== undefined && note.isLocked !== q.isLocked) continue;
     if (q.isPinned !== undefined && note.isPinned !== q.isPinned) continue;
     if (q.isEncrypted !== undefined && Boolean(note.isEncrypted) !== q.isEncrypted) continue;
-    if (q.hasFile && (note.attachments || []).length === 0) continue;
+    if (q.isLocalOnly !== undefined && Boolean(note.isLocalOnly) !== q.isLocalOnly) continue;
+    const attachments = note.attachments || [];
+    if (q.hasFile && attachments.length === 0) continue;
+    if (q.hasUrl && !/https?:\\/\\//i.test(`${note.title || ''}\\n${note.content || ''}`)) continue;
+    if (q.hasAudio && !attachments.some((attachment) => attachment.mimeType.toLowerCase().startsWith('audio/'))) continue;
+    if (q.hasImage && !attachments.some((attachment) => attachment.mimeType.toLowerCase().startsWith('image/'))) continue;
+    if (q.hasChecklist && !/^- \\[([ xX])\\] /m.test(note.content || '')) continue;
     if (q.beforeTs !== undefined && note.updatedAt > q.beforeTs) continue;
     if (q.afterTs !== undefined && note.updatedAt < q.afterTs) continue;
 

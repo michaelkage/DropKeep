@@ -127,7 +127,7 @@ export function useDriveSync({
       const res = await flushOutboxItems({
         token,
         outbox: outboxRef.current,
-        notes: notesRef.current.filter((note) => !note.isLocalOnly),
+        notes: notesRef.current,
         getLocalBlob: getAttachmentBlob,
         vaultPassphrase: vaultPassRef.current,
         vaultSalt: settingsRef.current.vaultSalt,
@@ -188,7 +188,7 @@ export function useDriveSync({
           const outboxRes = await flushOutboxItems({
             token,
             outbox: outboxRef.current,
-            notes: notesRef.current.filter((note) => !note.isLocalOnly),
+            notes: notesRef.current,
             getLocalBlob: getAttachmentBlob,
             vaultPassphrase: vaultPassRef.current,
             vaultSalt: settingsRef.current.vaultSalt,

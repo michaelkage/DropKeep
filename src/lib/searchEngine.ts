@@ -160,10 +160,10 @@ export function searchNotesHybrid(params: {
     if (q.isLocalOnly !== undefined && Boolean(note.isLocalOnly) !== q.isLocalOnly) continue;
     const attachments = note.attachments || [];
     if (q.hasFile && attachments.length === 0) continue;
-    if (q.hasUrl && !/https?:\\/\\//i.test(`${note.title || ''}\\n${note.content || ''}`)) continue;
+    if (q.hasUrl && !/https?:\/\//i.test(`${note.title || ''}\n${note.content || ''}`)) continue;
     if (q.hasAudio && !attachments.some((attachment) => attachment.mimeType.toLowerCase().startsWith('audio/'))) continue;
     if (q.hasImage && !attachments.some((attachment) => attachment.mimeType.toLowerCase().startsWith('image/'))) continue;
-    if (q.hasChecklist && !/^- \\[([ xX])\\] /m.test(note.content || '')) continue;
+    if (q.hasChecklist && !/^- \[([ xX])\] /m.test(note.content || '')) continue;
     if (q.beforeTs !== undefined && note.updatedAt > q.beforeTs) continue;
     if (q.afterTs !== undefined && note.updatedAt < q.afterTs) continue;
 

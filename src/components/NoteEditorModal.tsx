@@ -54,7 +54,6 @@ import {
 } from '../lib/aiCleanHelpers';
 import {
   computeBacklinks,
-  extractWikiLinks,
   formatDueAt,
   formatRelativeTime,
   looksLikeSacredContent,

@@ -206,6 +206,34 @@ export function validateAndSanitizeNote(
     isArchived: Boolean(r.isArchived),
     isLocked: Boolean(r.isLocked || isEncrypted),
     isEncrypted,
+    isLocalOnly: Boolean(r.isLocalOnly),
+    ...(typeof r.background === 'string' && /^(#[0-9a-f]{3,8}|[a-z][a-z0-9-]{0,31})$/i.test(r.background)
+      ? { background: r.background }
+      : {}),
+    ...(typeof r.templateId === 'string' ? { templateId: r.templateId.slice(0, 160) } : {}),
+    ...(r.reminderLocation && typeof r.reminderLocation === 'object' &&
+      Number.isFinite((r.reminderLocation as Record<string, unknown>).latitude) &&
+      Number.isFinite((r.reminderLocation as Record<string, unknown>).longitude) &&
+      Number.isFinite((r.reminderLocation as Record<string, unknown>).radiusMeters)
+      ? { reminderLocation: {
+          latitude: Math.max(-90, Math.min(90, Number((r.reminderLocation as Record<string, unknown>).latitude))),
+          longitude: Math.max(-180, Math.min(180, Number((r.reminderLocation as Record<string, unknown>).longitude))),
+          radiusMeters: Math.max(50, Math.min(10000, Number((r.reminderLocation as Record<string, unknown>).radiusMeters))),
+          ...(typeof (r.reminderLocation as Record<string, unknown>).label === 'string'
+            ? { label: String((r.reminderLocation as Record<string, unknown>).label).slice(0, 120) }
+            : {}),
+        } }
+      : {}),
+    ...(Array.isArray(r.transcriptSegments)
+      ? { transcriptSegments: r.transcriptSegments.slice(0, 5000).flatMap((segment, index) => {
+          if (!segment || typeof segment !== 'object') return [];
+          const item = segment as Record<string, unknown>;
+          if (typeof item.text !== 'string' || !Number.isFinite(item.startMs) || !Number.isFinite(item.endMs)) return [];
+          const startMs = Math.max(0, Number(item.startMs));
+          const endMs = Math.max(startMs, Number(item.endMs));
+          return [{ id: typeof item.id === 'string' ? item.id.slice(0, 120) : `segment-${index}`, startMs, endMs, text: item.text.slice(0, 4000) }];
+        }) }
+      : {}),
     ...(encryptedPayload ? { encryptedPayload } : {}),
     attachments,
     relatedNoteIds,

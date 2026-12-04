@@ -22,6 +22,7 @@ import {
   KeyRound,
   Lightbulb,
   Link2,
+  MapPin,
   ListChecks,
   ListTree,
   Lock,
@@ -200,6 +201,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [isLocked, setIsLocked] = useState(note.isLocked);
   const [dueAt, setDueAt] = useState<number | null>(note.dueAt ?? null);
   const [recurrence, setRecurrence] = useState<NoteRecurrence>(note.recurrence || 'none');
+  const [reminderLocation, setReminderLocation] = useState(note.reminderLocation);
+  const [locationRadius, setLocationRadius] = useState(note.reminderLocation?.radiusMeters ?? 250);
+  const [locationBusy, setLocationBusy] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>(note.attachments || []);
   const [relatedNoteIds, setRelatedNoteIds] = useState<string[]>(note.relatedNoteIds || []);
 
@@ -255,6 +259,9 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setIsLocked(note.isLocked);
     setDueAt(note.dueAt ?? null);
     setRecurrence(note.recurrence || 'none');
+    setReminderLocation(note.reminderLocation);
+    setLocationRadius(note.reminderLocation?.radiusMeters ?? 250);
+    setLocationBusy(false);
     setAttachments(note.attachments || []);
     setRelatedNoteIds(note.relatedNoteIds || []);
     setViewMode(note.isLocked ? 'raw' : 'interactive');
@@ -339,6 +346,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       isLocked !== note.isLocked ||
       (dueAt ?? null) !== (note.dueAt ?? null) ||
       recurrence !== (note.recurrence || 'none') ||
+      JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) ||
+      (reminderLocation?.radiusMeters ?? locationRadius) !== (note.reminderLocation?.radiusMeters ?? locationRadius) ||
       attachments.length !== (note.attachments || []).length ||
       relatedNoteIds.length !== (note.relatedNoteIds || []).length);
 
@@ -360,6 +369,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         dueAt,
         recurrence: dueAt !== null ? recurrence : 'none',
         remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
+        reminderLocation: reminderLocation ? { ...reminderLocation, radiusMeters: locationRadius } : undefined,
+        locationRemindedAt: JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) ? undefined : note.locationRemindedAt,
         attachments,
         relatedNoteIds: syncedRelated,
       },
@@ -2166,6 +2177,84 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       }}
                       className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
                     />
+                    <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1">
+                            <MapPin className="w-3 h-3" /> Location reminder
+                          </p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Alert when this device enters the saved area
+                          </p>
+                        </div>
+                        {reminderLocation ? (
+                          <button
+                            type="button"
+                            onClick={() => setReminderLocation(undefined)}
+                            className="text-[11px] font-medium text-rose-500 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={locationBusy || !navigator.geolocation}
+                            onClick={() => {
+                              if (!navigator.geolocation) {
+                                onNotify('Location reminders are not supported by this browser.', 'error');
+                                return;
+                              }
+                              setLocationBusy(true);
+                              navigator.geolocation.getCurrentPosition(
+                                (position) => {
+                                  setReminderLocation({
+                                    latitude: position.coords.latitude,
+                                    longitude: position.coords.longitude,
+                                    radiusMeters: locationRadius,
+                                    label: 'saved location',
+                                  });
+                                  setLocationBusy(false);
+                                  onNotify('Location saved. DropKeep will alert when this device enters the area.');
+                                },
+                                (error) => {
+                                  setLocationBusy(false);
+                                  onNotify(
+                                    error.code === error.PERMISSION_DENIED
+                                      ? 'Location permission was denied. Enable it in browser settings to use this reminder.'
+                                      : 'Could not read your current location. Check device location services and try again.',
+                                    'error'
+                                  );
+                                },
+                                { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 }
+                              );
+                            }}
+                            className="rounded-md bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50"
+                          >
+                            {locationBusy ? 'Getting location…' : 'Use current location'}
+                          </button>
+                        )}
+                      </div>
+                      {reminderLocation && (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                            <MapPin className="inline w-3 h-3 mr-1" />
+                            Saved · {reminderLocation.latitude.toFixed(4)}, {reminderLocation.longitude.toFixed(4)}
+                          </p>
+                          <select
+                            aria-label="Location reminder radius"
+                            value={locationRadius}
+                            onChange={(event) => setLocationRadius(Number(event.target.value))}
+                            className="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px]"
+                          >
+                            <option value={100}>100 m</option>
+                            <option value={250}>250 m</option>
+                            <option value={500}>500 m</option>
+                            <option value={1000}>1 km</option>
+                            <option value={2000}>2 km</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
                     {dueAt !== null && (
                       <div className="mt-1.5 space-y-1.5">
                         <div className="flex items-center justify-between gap-2">

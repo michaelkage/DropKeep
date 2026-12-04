@@ -7,13 +7,15 @@ interface Props {
   onContentChange: (content: string) => void;
   localOnly: boolean;
   onLocalOnlyChange: (value: boolean) => void;
+  background: string;
+  onBackgroundChange: (value: string) => void;
   disabled?: boolean;
   title: string;
   onApplyTemplate: (title: string, content: string) => void;
   onNavigateMatch: (start: number, end: number) => void;
 }
 
-export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, title, onApplyTemplate, onNavigateMatch, disabled = false }) => {
+export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, background, onBackgroundChange, title, onApplyTemplate, onNavigateMatch, disabled = false }) => {
   const [find, setFind] = useState('');
   const [replacement, setReplacement] = useState('');
   const [candidate, setCandidate] = useState('');
@@ -87,6 +89,11 @@ export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, l
             {templates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}
           </select>
         )}
+        <label className="inline-flex min-h-9 items-center gap-2 text-xs font-medium">
+          Background
+          <input aria-label="Custom note background" type="color" value={background || '#ffffff'} disabled={disabled} onChange={(event) => onBackgroundChange(event.target.value)} />
+        </label>
+        {background && <button type="button" disabled={disabled} onClick={() => onBackgroundChange('')} className="min-h-9 rounded-lg border px-2 text-xs">Reset color</button>}
         <label className="ml-auto inline-flex min-h-9 items-center gap-2 text-xs font-medium">
           <input type="checkbox" checked={localOnly} disabled={disabled} onChange={(event) => onLocalOnlyChange(event.target.checked)} />
           Local-only (never sync)

@@ -77,6 +77,7 @@ import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AdvancedNoteTools } from './AdvancedNoteTools';
+import { DrawingCanvas } from './DrawingCanvas';
 import { AttachmentItem } from './AttachmentPreview';
 import { NOTE_COLOR_CLASSES } from './NoteCard';
 
@@ -1569,6 +1570,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 )}
 
                 <AdvancedNoteTools content={content} onContentChange={setContent} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} disabled={isCipherLocked || isLocked} />
+                <DrawingCanvas disabled={isCipherLocked} onSave={async (file) => {
+                  if (!onAttachFilesToNote) { onNotify('Attachment support is unavailable in this view.', 'error'); return; }
+                  await onAttachFilesToNote(note.id, [file]);
+                  onNotify('Drawing attached to note.');
+                }} />
 
                 {/* Wiki-Links & Slash Command Popover Menus */}
                 {wikiTrigger && wikiCandidates.length > 0 && (

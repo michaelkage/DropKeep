@@ -38,6 +38,9 @@ export function buildMarkdownWithFrontmatter(note: Note): string {
     `archived: ${Boolean(note.isArchived)}`,
     `locked: ${Boolean(note.isLocked)}`,
     `encrypted: ${Boolean(note.isEncrypted)}`,
+    `localOnly: ${Boolean(note.isLocalOnly)}`,
+    ...(note.background ? [`background: ${yamlEscape(note.background)}`] : []),
+    ...(note.reminderLocation ? [`reminderLocation: ${yamlEscape(JSON.stringify(note.reminderLocation))}`] : []),
   ];
   if (typeof note.dueAt === 'number' && Number.isFinite(note.dueAt)) {
     lines.push(`dueAt: ${yamlEscape(new Date(note.dueAt).toISOString())}`);

@@ -424,12 +424,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setSlashTrigger(null);
       return;
     }
-    const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(before);
+    const mentionMatch = /(?:^|\s)@([^\n,;]*)$/.exec(before);
     if (mentionMatch) {
       const atOffset = mentionMatch[0].lastIndexOf('@');
       setWikiTrigger({
         start: cursorPos - mentionMatch[0].length + atOffset,
-        query: mentionMatch[1].toLowerCase(),
+        query: mentionMatch[1].trim().toLowerCase(),
         syntax: 'mention',
       });
       setSlashTrigger(null);

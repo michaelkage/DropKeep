@@ -370,7 +370,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         recurrence: dueAt !== null ? recurrence : 'none',
         remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
         reminderLocation: reminderLocation ? { ...reminderLocation, radiusMeters: locationRadius } : undefined,
-        locationRemindedAt: JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) ? undefined : note.locationRemindedAt,
+        locationRemindedAt: JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) || locationRadius !== (note.reminderLocation?.radiusMeters ?? 250) ? undefined : note.locationRemindedAt,
         attachments,
         relatedNoteIds: syncedRelated,
       },

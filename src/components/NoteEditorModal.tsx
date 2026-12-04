@@ -1569,7 +1569,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 )}
 
-                <AdvancedNoteTools title={title} content={content} onContentChange={setContent} onApplyTemplate={(nextTitle, nextContent) => { setTitle(nextTitle); setContent(nextContent); }} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} disabled={isCipherLocked || isLocked} />
+                <AdvancedNoteTools title={title} content={content} onContentChange={setContent} onApplyTemplate={(nextTitle, nextContent) => { setTitle(nextTitle); setContent(nextContent); }} onNavigateMatch={(start, end) => { const editor = editorTextareaRef.current; if (editor) { editor.focus(); editor.setSelectionRange(start, end); } }} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} disabled={isCipherLocked || isLocked} />
                 <DrawingCanvas disabled={isCipherLocked} onSave={async (file) => {
                   if (!onAttachFilesToNote) { onNotify('Attachment support is unavailable in this view.', 'error'); return; }
                   await onAttachFilesToNote(note.id, [file]);

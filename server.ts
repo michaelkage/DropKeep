@@ -343,7 +343,7 @@ async function startServer() {
         };
       }
       const now = Date.now();
-      const content = [text.trim(), safeUrl].filter(Boolean).join('\\n');
+      const content = [text.trim(), safeUrl].filter(Boolean).join('\n');
       const note = {
         id: 'capture-' + crypto.randomUUID(), title: title || safeUrl || 'Quick capture', content,
         folder: 'Inbox', tags: [], color: 'default', isPinned: false, isArchived: false,

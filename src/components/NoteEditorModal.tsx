@@ -146,6 +146,7 @@ interface NoteEditorModalProps {
   onSnoozeReminder?: (noteId: string, preset: '15m' | '1h' | 'tomorrow9am') => void;
   onCompleteRecurring?: (noteId: string) => void;
   onClose: () => void;
+  onDuplicateNote: (note: Note) => void;
   onSave: (
     noteId: string,
     updates: Partial<Note>,
@@ -176,6 +177,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   onSnoozeReminder,
   onCompleteRecurring,
   onClose,
+  onDuplicateNote,
   onSave,
   onAttachFilesToNote,
   onRestoreVersion,
@@ -1160,6 +1162,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
             {!isCipherLocked && (
               <>
+                <button
+                  type="button"
+                  disabled={isCipherLocked}
+                  onClick={() => onDuplicateNote(note)}
+                  title="Duplicate note"
+                  aria-label="Duplicate note"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Copy className="w-4 h-4" />
+                </button>
+
                 <button
                   type="button"
                   onClick={() => void handleCopyContent()}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Download,
   Eye,
@@ -10,7 +10,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { Attachment } from '../types/note';
+import type { Attachment, TranscriptSegment } from '../types/note';
 import { acquireBlobUrl, releaseBlobUrl } from '../lib/blobUrlCache';
 import { getAttachmentBlob } from '../lib/storage';
 import { formatBytes } from '../lib/heuristics';
@@ -22,6 +22,7 @@ interface AttachmentItemProps {
   isVaultLocked?: boolean;
   onDecryptBlob?: (attachment: Attachment) => Promise<Blob | undefined>;
   onTranscribeAudio?: (attachment: Attachment) => void | Promise<void>;
+  transcriptSegments?: TranscriptSegment[];
 }
 
 function isTextPreviewable(att: Attachment): boolean {
@@ -44,6 +45,8 @@ export const AttachmentItem: React.FC<AttachmentItemProps> = ({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [textPreview, setTextPreview] = useState<string | null>(null);
   const [transcribing, setTranscribing] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const audioRef = useRef<HTMLAudioElement>(null);
 
   const isLockedEncrypted = Boolean(attachment.isEncrypted && isVaultLocked);
   const isImage = attachment.mimeType.startsWith('image/');
@@ -197,12 +200,46 @@ export const AttachmentItem: React.FC<AttachmentItemProps> = ({
               : ''}
           </p>
           {!compact && isAudio && objectUrl && !isLockedEncrypted && (
-            <audio
-              controls
-              src={objectUrl}
-              onClick={(e) => e.stopPropagation()}
-              className="mt-1.5 h-8 w-full max-w-[260px]"
-            />
+            <div className="mt-1.5 space-y-1.5">
+              <audio
+                ref={audioRef}
+                controls
+                src={objectUrl}
+                onClick={(e) => e.stopPropagation()}
+                onRateChange={(e) => setPlaybackRate(e.currentTarget.playbackRate)}
+                className="h-8 w-full max-w-[260px]"
+              />
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-500">
+                Speed
+                <select
+                  value={String(playbackRate)}
+                  onChange={(e) => {
+                    const rate = Number(e.target.value);
+                    setPlaybackRate(rate);
+                    if (audioRef.current) audioRef.current.playbackRate = rate;
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="rounded border border-slate-200 bg-white px-1.5 py-1 dark:border-slate-700 dark:bg-slate-900"
+                >
+                  {[0.75, 1, 1.25, 1.5, 2].map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
+                </select>
+              </label>
+              {transcriptSegments.length > 0 && (
+                <div className="max-h-28 space-y-1 overflow-y-auto" aria-label="Timestamped transcript">
+                  {transcriptSegments.map((segment) => (
+                    <button key={segment.id} type="button" onClick={(e) => {
+                      e.stopPropagation();
+                      if (audioRef.current) {
+                        audioRef.current.currentTime = segment.startMs / 1000;
+                        void audioRef.current.play();
+                      }
+                    }} className="block w-full rounded px-1.5 py-1 text-left text-[11px] text-slate-600 hover:bg-blue-50 dark:text-slate-300 dark:hover:bg-blue-950/40">
+                      <span className="mr-1.5 tabular-nums text-blue-600 dark:text-blue-400">{(segment.startMs / 1000).toFixed(1)}s</span>{segment.text}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
 

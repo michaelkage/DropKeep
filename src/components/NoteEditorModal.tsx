@@ -2205,6 +2205,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                                 return;
                               }
                               setLocationBusy(true);
+                              void onEnsureReminderPermission?.();
                               navigator.geolocation.getCurrentPosition(
                                 (position) => {
                                   setReminderLocation({

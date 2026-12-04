@@ -194,6 +194,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [customFolderMode, setCustomFolderMode] = useState(false);
   const [tagsText, setTagsText] = useState(note.tags.join(', '));
   const [color, setColor] = useState<NoteColor>(note.color || 'default');
+  const [background, setBackground] = useState(note.background || '');
   const [isPinned, setIsPinned] = useState(note.isPinned);
   const [isLocalOnly, setIsLocalOnly] = useState(Boolean(note.isLocalOnly));
   const [isLocked, setIsLocked] = useState(note.isLocked);
@@ -248,6 +249,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setCustomFolderMode(false);
     setTagsText(note.tags.join(', '));
     setColor(note.color || 'default');
+    setBackground(note.background || '');
     setIsPinned(note.isPinned);
     setIsLocalOnly(Boolean(note.isLocalOnly));
     setIsLocked(note.isLocked);
@@ -331,6 +333,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       normalizedFolder !== note.folder ||
       tagsText !== note.tags.join(', ') ||
       color !== note.color ||
+      background !== (note.background || '') ||
       isPinned !== note.isPinned ||
       isLocalOnly !== Boolean(note.isLocalOnly) ||
       isLocked !== note.isLocked ||
@@ -350,6 +353,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         folder: normalizedFolder,
         tags: parseTags(tagsText),
         color,
+        background: background || undefined,
         isPinned,
         isLocked,
         isLocalOnly,
@@ -1078,6 +1082,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         aria-modal="true"
         aria-label="Edit note"
         onClick={(e) => e.stopPropagation()}
+        style={background ? { backgroundColor: background } : undefined}
         className={`printable-note relative flex flex-col w-full ${modalMeasureClass} max-h-[94vh] sm:max-h-[89vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
       >
         {/* Top Editor Toolbar */}
@@ -1594,7 +1599,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 )}
 
-                <AdvancedNoteTools title={title} content={content} onContentChange={setContent} onApplyTemplate={(nextTitle, nextContent) => { setTitle(nextTitle); setContent(nextContent); }} onNavigateMatch={(start, end) => { const editor = editorTextareaRef.current; if (editor) { editor.focus(); editor.setSelectionRange(start, end); } }} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} disabled={isCipherLocked || isLocked} />
+                <AdvancedNoteTools title={title} content={content} onContentChange={setContent} onApplyTemplate={(nextTitle, nextContent) => { setTitle(nextTitle); setContent(nextContent); }} onNavigateMatch={(start, end) => { const editor = editorTextareaRef.current; if (editor) { editor.focus(); editor.setSelectionRange(start, end); } }} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} background={background} onBackgroundChange={setBackground} disabled={isCipherLocked || isLocked} />
                 <DrawingCanvas disabled={isCipherLocked} onSave={async (file) => {
                   if (!onAttachFilesToNote) { onNotify('Attachment support is unavailable in this view.', 'error'); return; }
                   await onAttachFilesToNote(note.id, [file]);

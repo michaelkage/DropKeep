@@ -1,14 +1,147 @@
-import type { FormatNoteResult, Note, SmartOrganizePlan } from '../types/note';
+import type {
+  AttachmentExtractionResult,
+  AutoCleanProposal,
+  FormatNoteResult,
+  Note,
+  SmartOrganizePlan,
+} from '../types/note';
+import {
+  normalizeClarificationQuestions,
+  normalizeSuggestedAdditions,
+} from './aiCleanHelpers';
+import { normalizeFolderPath } from './folders';
 import { computeTextHash } from './heuristics';
+import { parseGeminiError, parseRetryAfterSeconds } from './geminiResilience';
+import { saveBackfillCheckpoint } from './storage';
+
+export class GeminiClientError extends Error {
+  status: number;
+  code: string;
+  retryable: boolean;
+  retryAfterSec?: number;
+
+  constructor(
+    message: string,
+    options: { status?: number; code?: string; retryable?: boolean; retryAfterSec?: number } = {}
+  ) {
+    super(message);
+    this.name = 'GeminiClientError';
+    this.status = options.status ?? 500;
+    this.code = options.code ?? 'AI_ERROR';
+    this.retryable = Boolean(options.retryable);
+    this.retryAfterSec = options.retryAfterSec;
+  }
+}
+
+export function formatAiErrorForUser(err: unknown, fallback = 'AI request failed.'): string {
+  if (err instanceof GeminiClientError) {
+    return err.message;
+  }
+  const parsed = parseGeminiError(err);
+  return parsed.userMessage || fallback;
+}
+
+export function isRetryableAiError(err: unknown): boolean {
+  if (err instanceof GeminiClientError) return err.retryable;
+  return parseGeminiError(err).retryable;
+}
 
 function buildHeaders(proxyPin?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'DropKeep',
   };
   if (proxyPin && proxyPin.trim()) {
     headers['X-DropKeep-Pin'] = proxyPin.trim();
   }
   return headers;
+}
+
+async function toClientError(res: Response, fallbackMsg: string): Promise<GeminiClientError> {
+  const rawText = await res.text().catch(() => '');
+  let bodyMsg = rawText;
+  let bodyCode: string | undefined;
+  let retryable: boolean | undefined;
+  let retryAfterSec = parseRetryAfterSeconds(res.headers.get('Retry-After'));
+
+  try {
+    const parsedJson = JSON.parse(rawText) as {
+      error?: string | { message?: string; code?: number; status?: string };
+      status?: string;
+      retryable?: boolean;
+      retryAfterSec?: number;
+    };
+    if (typeof parsedJson.error === 'string') {
+      bodyMsg = parsedJson.error;
+    } else if (parsedJson.error && typeof parsedJson.error.message === 'string') {
+      bodyMsg = parsedJson.error.message;
+    }
+    if (typeof parsedJson.status === 'string') bodyCode = parsedJson.status;
+    if (typeof parsedJson.retryable === 'boolean') retryable = parsedJson.retryable;
+    if (typeof parsedJson.retryAfterSec === 'number') retryAfterSec = parsedJson.retryAfterSec;
+  } catch {
+    // Keep rawText
+  }
+
+  const parsed = parseGeminiError(bodyMsg || fallbackMsg, res.status);
+  return new GeminiClientError(parsed.userMessage || fallbackMsg, {
+    status: res.status || parsed.httpStatus,
+    code: bodyCode || parsed.grpcStatus,
+    retryable: retryable ?? parsed.retryable,
+    retryAfterSec: retryAfterSec ?? parsed.retryAfterSec,
+  });
+}
+
+async function fetchAiJson<T>(
+  url: string,
+  init: RequestInit,
+  options: { maxRetries?: number; baseDelayMs?: number; fallbackMsg: string; signal?: AbortSignal }
+): Promise<T> {
+  const { maxRetries = 2, baseDelayMs = 850, fallbackMsg, signal } = options;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) {
+      throw new GeminiClientError('Request cancelled.', { status: 499, code: 'ABORTED', retryable: false });
+    }
+
+    try {
+      const res = await fetch(url, { ...init, signal });
+      if (res.ok) {
+        return (await res.json()) as T;
+      }
+
+      const clientErr = await toClientError(res, fallbackMsg);
+      if (!clientErr.retryable || attempt === maxRetries) {
+        throw clientErr;
+      }
+
+      const jitter = Math.floor(Math.random() * 250);
+      const retryMs = Math.min(
+        4000,
+        Math.max(baseDelayMs * Math.pow(2, attempt) + jitter, (clientErr.retryAfterSec || 0) * 1000)
+      );
+      await new Promise((r) => setTimeout(r, retryMs));
+    } catch (err) {
+      if (err instanceof GeminiClientError) {
+        if (!err.retryable || attempt === maxRetries) throw err;
+      } else if (signal?.aborted) {
+        throw new GeminiClientError('Request cancelled.', { status: 499, code: 'ABORTED', retryable: false });
+      } else if (attempt === maxRetries) {
+        const parsed = parseGeminiError(err);
+        throw new GeminiClientError(parsed.userMessage || fallbackMsg, {
+          status: parsed.httpStatus,
+          code: parsed.grpcStatus,
+          retryable: parsed.retryable,
+          retryAfterSec: parsed.retryAfterSec,
+        });
+      }
+
+      const jitter = Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt) + jitter));
+    }
+  }
+
+  throw new GeminiClientError(fallbackMsg, { status: 503, code: 'UNAVAILABLE', retryable: true });
 }
 
 export function l2Normalize(vec: number[]): number[] {
@@ -21,37 +154,202 @@ export function l2Normalize(vec: number[]): number[] {
   return vec.map((v) => v / norm);
 }
 
+export async function establishPinSession(pin: string): Promise<boolean> {
+  const res = await fetch('/api/auth/session', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'DropKeep',
+    },
+    body: JSON.stringify({ pin }),
+  });
+  return res.ok;
+}
+
+export async function clearPinSession(): Promise<void> {
+  await fetch('/api/auth/session', {
+    method: 'DELETE',
+    headers: { 'X-Requested-With': 'DropKeep' },
+  }).catch(() => undefined);
+}
+
 export async function formatLivingNote(params: {
   note: Note;
   existingFolders: string[];
   proxyPin?: string;
+  userGuidance?: string;
+  attachmentContext?: string;
 }): Promise<FormatNoteResult> {
-  const { note, existingFolders, proxyPin } = params;
+  const { note, existingFolders, proxyPin, userGuidance, attachmentContext } = params;
 
-  // Hard architectural guardrail: never run AI formatting on locked sacred notes
   if (note.isLocked) {
-    throw new Error('Cannot run AI formatting on an Exact Text Locked note.');
+    throw new GeminiClientError('Cannot run AI formatting on an Exact Text Locked note.', {
+      status: 400,
+      code: 'LOCKED_NOTE_GUARDRAIL',
+      retryable: false,
+    });
   }
 
-  const res = await fetch('/api/gemini/format', {
-    method: 'POST',
-    headers: buildHeaders(proxyPin),
-    body: JSON.stringify({
-      title: note.title,
-      content: note.content,
-      folder: note.folder,
-      tags: note.tags,
-      isLocked: note.isLocked,
-      existingFolders,
-    }),
-  });
+  const derivedAttachmentContext =
+    attachmentContext ??
+    ((note.attachments || [])
+      .map((a) => {
+        const extra = [a.caption, a.extractedText].filter(Boolean).join(' — ');
+        return extra ? `[${a.name}]: ${extra}` : '';
+      })
+      .filter(Boolean)
+      .join('\n') ||
+      undefined);
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Formatting failed (${res.status}).`);
+  const raw = await fetchAiJson<FormatNoteResult>(
+    '/api/gemini/format',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({
+        title: note.title,
+        content: note.content,
+        folder: note.folder,
+        tags: note.tags,
+        isLocked: note.isLocked,
+        existingFolders,
+        userGuidance,
+        attachmentContext: derivedAttachmentContext,
+      }),
+    },
+    { maxRetries: 2, baseDelayMs: 900, fallbackMsg: 'AI formatting failed.' }
+  );
+
+  return {
+    title: typeof raw.title === 'string' ? raw.title : note.title,
+    formattedContent:
+      typeof raw.formattedContent === 'string' ? raw.formattedContent : note.content,
+    suggestedFolder: normalizeFolderPath(raw.suggestedFolder || note.folder || 'Inbox'),
+    suggestedTags: Array.isArray(raw.suggestedTags)
+      ? Array.from(
+          new Set(raw.suggestedTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean))
+        )
+      : [],
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    clarificationQuestions: normalizeClarificationQuestions(raw.clarificationQuestions),
+    suggestedAdditions: normalizeSuggestedAdditions(raw.suggestedAdditions),
+  };
+}
+
+export async function cleanNotesWorkspaceChunked(params: {
+  notes: Note[];
+  existingFolders: string[];
+  proxyPin?: string;
+  userGuidance?: string;
+  signal?: AbortSignal;
+  onProgress?: (done: number, total: number, batchIndex: number, batchCount: number) => void;
+}): Promise<AutoCleanProposal[]> {
+  const { notes, existingFolders, proxyPin, userGuidance, signal, onProgress } = params;
+  const eligible = notes.filter(
+    (n) => !n.deletedAt && !n.isLocked && !n.isEncrypted && (n.title.trim() || n.content.trim())
+  );
+
+  if (eligible.length === 0) {
+    onProgress?.(0, 0, 0, 0);
+    return [];
   }
 
-  return (await res.json()) as FormatNoteResult;
+  const noteMap = new Map(eligible.map((n) => [n.id, n]));
+  const CHUNK_SIZE = 5;
+  const chunks: Note[][] = [];
+  for (let i = 0; i < eligible.length; i += CHUNK_SIZE) {
+    chunks.push(eligible.slice(i, i + CHUNK_SIZE));
+  }
+
+  const proposals: AutoCleanProposal[] = [];
+  let done = 0;
+  onProgress?.(0, eligible.length, 0, chunks.length);
+
+  for (let bIdx = 0; bIdx < chunks.length; bIdx++) {
+    if (signal?.aborted) {
+      throw new GeminiClientError('Auto-clean cancelled.', {
+        status: 499,
+        code: 'ABORTED',
+        retryable: false,
+      });
+    }
+
+    const chunk = chunks[bIdx];
+    const data = await fetchAiJson<{
+      items?: Array<{
+        noteId: string;
+        cleanedTitle?: string;
+        cleanedContent?: string;
+        suggestedFolder?: string;
+        suggestedTags?: string[];
+        summary?: string;
+        clarificationQuestions?: unknown;
+        suggestedAdditions?: unknown;
+      }>;
+    }>(
+      '/api/gemini/clean-all',
+      {
+        method: 'POST',
+        headers: buildHeaders(proxyPin),
+        body: JSON.stringify({
+          notes: chunk.map((n) => ({
+            id: n.id,
+            title: n.title,
+            content: n.content,
+            folder: n.folder,
+            tags: n.tags,
+            isLocked: false,
+            isEncrypted: false,
+          })),
+          existingFolders,
+          userGuidance,
+        }),
+      },
+      {
+        maxRetries: 2,
+        baseDelayMs: 950,
+        fallbackMsg: 'Auto-structure & clean failed.',
+        signal,
+      }
+    );
+
+    for (const item of data.items || []) {
+      const orig = noteMap.get(item.noteId);
+      if (!orig) continue;
+      proposals.push({
+        noteId: orig.id,
+        originalTitle: orig.title,
+        originalContent: orig.content,
+        originalFolder: orig.folder || 'Inbox',
+        originalTags: orig.tags || [],
+        cleanedTitle:
+          typeof item.cleanedTitle === 'string' && item.cleanedTitle.trim()
+            ? item.cleanedTitle.trim()
+            : orig.title,
+        cleanedContent:
+          typeof item.cleanedContent === 'string' && item.cleanedContent.trim()
+            ? item.cleanedContent
+            : orig.content,
+        suggestedFolder: normalizeFolderPath(item.suggestedFolder || orig.folder || 'Inbox'),
+        suggestedTags: Array.isArray(item.suggestedTags)
+          ? Array.from(
+              new Set([
+                ...(orig.tags || []).map((t) => t.toLowerCase()),
+                ...item.suggestedTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean),
+              ])
+            )
+          : orig.tags || [],
+        summary: typeof item.summary === 'string' ? item.summary : '',
+        clarificationQuestions: normalizeClarificationQuestions(item.clarificationQuestions),
+        suggestedAdditions: normalizeSuggestedAdditions(item.suggestedAdditions),
+      });
+    }
+
+    done += chunk.length;
+    onProgress?.(Math.min(done, eligible.length), eligible.length, bIdx + 1, chunks.length);
+  }
+
+  return proposals;
 }
 
 export async function planSmartOrganization(params: {
@@ -60,7 +358,7 @@ export async function planSmartOrganization(params: {
   proxyPin?: string;
 }): Promise<SmartOrganizePlan> {
   const { notes, folders, proxyPin } = params;
-  const activeNotes = notes.filter((n) => !n.deletedAt && !n.isArchived);
+  const activeNotes = notes.filter((n) => !n.deletedAt && !n.isArchived && !n.isEncrypted);
 
   if (activeNotes.length === 0) {
     return { folderMoves: [], mergeProposals: [], linkProposals: [] };
@@ -69,28 +367,7 @@ export async function planSmartOrganization(params: {
   const lockedIds = new Set(activeNotes.filter((n) => n.isLocked).map((n) => n.id));
   const noteMap = new Map(activeNotes.map((n) => [n.id, n]));
 
-  const res = await fetch('/api/gemini/organize', {
-    method: 'POST',
-    headers: buildHeaders(proxyPin),
-    body: JSON.stringify({
-      notes: activeNotes.map((n) => ({
-        id: n.id,
-        title: n.title,
-        content: n.content,
-        folder: n.folder,
-        tags: n.tags,
-        isLocked: n.isLocked,
-      })),
-      folders,
-    }),
-  });
-
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Smart Organize failed (${res.status}).`);
-  }
-
-  const raw = (await res.json()) as {
+  const raw = await fetchAiJson<{
     folderMoves?: Array<{
       noteId: string;
       suggestedFolder: string;
@@ -109,9 +386,26 @@ export async function planSmartOrganization(params: {
       noteIdB: string;
       reason: string;
     }>;
-  };
+  }>(
+    '/api/gemini/organize',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({
+        notes: activeNotes.map((n) => ({
+          id: n.id,
+          title: n.title,
+          content: n.content,
+          folder: n.folder,
+          tags: n.tags,
+          isLocked: n.isLocked,
+        })),
+        folders,
+      }),
+    },
+    { maxRetries: 2, baseDelayMs: 1000, fallbackMsg: 'Smart Organize failed.' }
+  );
 
-  // Hard architectural guardrail: exclude locked notes from merge proposals
   const mergeProposals = (raw.mergeProposals || []).filter(
     (m) =>
       noteMap.has(m.targetNoteId) &&
@@ -150,39 +444,105 @@ export async function classifyNoteFolder(params: {
   proxyPin?: string;
 }): Promise<ClassifyFolderResult> {
   const { title, content, tags, existingFolders, proxyPin } = params;
-  const res = await fetch('/api/gemini/classify-folder', {
-    method: 'POST',
-    headers: buildHeaders(proxyPin),
-    body: JSON.stringify({
-      title,
-      content,
-      tags,
-      existingFolders,
-    }),
-  });
-
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Folder classification failed (${res.status}).`);
-  }
-
-  return (await res.json()) as ClassifyFolderResult;
+  return fetchAiJson<ClassifyFolderResult>(
+    '/api/gemini/classify-folder',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({
+        title,
+        content,
+        tags,
+        existingFolders,
+      }),
+    },
+    { maxRetries: 2, baseDelayMs: 800, fallbackMsg: 'Folder classification failed.' }
+  );
 }
 
-export async function generateEmbedding(text: string, proxyPin?: string): Promise<number[]> {
-  const res = await fetch('/api/gemini/embed', {
-    method: 'POST',
-    headers: buildHeaders(proxyPin),
-    body: JSON.stringify({ text }),
-  });
+export async function extractAttachmentContent(params: {
+  file: Blob;
+  name: string;
+  mimeType: string;
+  existingFolders: string[];
+  proxyPin?: string;
+}): Promise<AttachmentExtractionResult | null> {
+  const { file, name, mimeType, existingFolders, proxyPin } = params;
+  if (file.size > 8 * 1024 * 1024) return null;
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Embedding failed (${res.status}).`);
+  const supported =
+    mimeType.startsWith('image/') ||
+    mimeType === 'application/pdf' ||
+    mimeType.startsWith('text/') ||
+    mimeType === 'application/json';
+  if (!supported) return null;
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
+  const base64Data = btoa(bin);
 
-  const data = (await res.json()) as { embedding: number[] };
+  try {
+    return await fetchAiJson<AttachmentExtractionResult>(
+      '/api/gemini/extract-attachment',
+      {
+        method: 'POST',
+        headers: buildHeaders(proxyPin),
+        body: JSON.stringify({
+          name,
+          mimeType,
+          base64Data,
+          existingFolders,
+        }),
+      },
+      { maxRetries: 2, baseDelayMs: 900, fallbackMsg: 'Attachment extraction failed.' }
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function generateEmbedding(
+  text: string,
+  proxyPin?: string,
+  signal?: AbortSignal
+): Promise<number[]> {
+  const data = await fetchAiJson<{ embedding: number[] }>(
+    '/api/gemini/embed',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({ text }),
+    },
+    { maxRetries: 1, baseDelayMs: 650, fallbackMsg: 'Embedding generation failed.', signal }
+  );
   return l2Normalize(data.embedding);
+}
+
+export async function generateEmbeddingsBatch(
+  items: Array<{ id: string; text: string }>,
+  proxyPin?: string,
+  signal?: AbortSignal
+): Promise<Array<{ id: string; embedding: number[] }>> {
+  const data = await fetchAiJson<{
+    embeddings: Array<{ id: string; embedding: number[] }>;
+  }>(
+    '/api/gemini/embed-batch',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({ items }),
+    },
+    { maxRetries: 2, baseDelayMs: 950, fallbackMsg: 'Batch embedding failed.', signal }
+  );
+  return (data.embeddings || []).map((e) => ({
+    id: e.id,
+    embedding: l2Normalize(e.embedding),
+  }));
 }
 
 export async function backfillEmbeddings(params: {
@@ -193,11 +553,17 @@ export async function backfillEmbeddings(params: {
   signal?: AbortSignal;
 }): Promise<number> {
   const { notes, proxyPin, onNoteEmbedded, onProgress, signal } = params;
-  const active = notes.filter((n) => !n.deletedAt && (n.title.trim() || n.content.trim()));
+  const active = notes.filter(
+    (n) => !n.deletedAt && !n.isEncrypted && (n.title.trim() || n.content.trim())
+  );
 
   const pending: Array<{ note: Note; text: string; hash: string }> = [];
   for (const note of active) {
-    const text = `${note.title}\n${note.content}`.trim();
+    const attachmentExtra = (note.attachments || [])
+      .map((a) => `${a.caption || ''} ${a.extractedText || ''}`.trim())
+      .filter(Boolean)
+      .join('\n');
+    const text = `${note.title}\n${note.content}\n${attachmentExtra}`.trim();
     if (text.length < 10) continue;
     const hash = await computeTextHash(text);
     if (!note.embedding || note.embedding.length === 0 || note.embeddingTextHash !== hash) {
@@ -207,20 +573,59 @@ export async function backfillEmbeddings(params: {
 
   let completed = 0;
   onProgress?.(0, pending.length);
-
-  for (const item of pending) {
-    if (signal?.aborted) break;
-    try {
-      const vec = await generateEmbedding(item.text, proxyPin);
-      onNoteEmbedded(item.note.id, vec, item.hash);
-      completed += 1;
-      onProgress?.(completed, pending.length);
-    } catch (err) {
-      console.warn('Backfill embedding skipped for note:', item.note.id, err);
-    }
-    // Throttled pacing between requests
-    await new Promise((r) => setTimeout(r, 280));
+  if (pending.length === 0) {
+    await saveBackfillCheckpoint(null).catch(() => undefined);
+    return 0;
   }
 
+  const BATCH_SIZE = 12;
+  for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+    if (signal?.aborted) break;
+    const batch = pending.slice(i, i + BATCH_SIZE);
+    const hashById = new Map(batch.map((b) => [b.note.id, b.hash]));
+
+    try {
+      const results = await generateEmbeddingsBatch(
+        batch.map((b) => ({ id: b.note.id, text: b.text })),
+        proxyPin,
+        signal
+      );
+      for (const r of results) {
+        onNoteEmbedded(r.id, r.embedding, hashById.get(r.id) || '');
+        completed += 1;
+      }
+      onProgress?.(completed, pending.length);
+      await saveBackfillCheckpoint({
+        done: completed,
+        total: pending.length,
+        lastNoteId: batch[batch.length - 1].note.id,
+        updatedAt: Date.now(),
+      }).catch(() => undefined);
+    } catch (err) {
+      if (signal?.aborted) break;
+      // Back off on 503/429 before attempting per-item fallback
+      if (isRetryableAiError(err)) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      for (const item of batch) {
+        if (signal?.aborted) break;
+        try {
+          const vec = await generateEmbedding(item.text, proxyPin, signal);
+          onNoteEmbedded(item.note.id, vec, item.hash);
+          completed += 1;
+          onProgress?.(completed, pending.length);
+        } catch {
+          // Skip transient failure without corrupting remaining notes
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  if (completed >= pending.length) {
+    await saveBackfillCheckpoint(null).catch(() => undefined);
+  }
   return completed;
 }

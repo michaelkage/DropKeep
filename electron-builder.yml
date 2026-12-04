@@ -1,0 +1,30 @@
+appId: app.dropkeep.desktop
+productName: DropKeep
+copyright: Copyright © DropKeep Contributors
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - server.ts
+  - src/server/**/*
+  - src/lib/geminiResilience.ts
+  - package.json
+protocols:
+  name: DropKeep Capture URL
+  schemes:
+    - dropkeep
+mac:
+  category: public.app-category.productivity
+  target:
+    - dmg
+    - zip
+win:
+  target:
+    - nsis
+    - portable
+linux:
+  category: Office
+  target:
+    - AppImage
+    - deb

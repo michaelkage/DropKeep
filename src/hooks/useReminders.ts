@@ -1,0 +1,104 @@
+import { useCallback, useEffect } from 'react';
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import type { Note } from '../types/note';
+
+interface UseRemindersParams {
+  hydrated: boolean;
+  notes: Note[];
+  notesRef: MutableRefObject<Note[]>;
+  setNotes: Dispatch<SetStateAction<Note[]>>;
+  onOpenNote: (noteId: string) => void;
+  notify: (
+    message: string,
+    tone?: 'info' | 'error',
+    action?: { label: string; onClick: () => void }
+  ) => void;
+}
+
+export function useReminders({
+  hydrated,
+  notes,
+  notesRef,
+  setNotes,
+  onOpenNote,
+  notify,
+}: UseRemindersParams) {
+  const ensureNotificationPermission = useCallback(async () => {
+    if (window.electronAPI?.isElectron) return true;
+    if (typeof Notification === 'undefined') return false;
+    if (Notification.permission === 'granted') return true;
+    if (Notification.permission === 'denied') return false;
+    try {
+      const res = await Notification.requestPermission();
+      return res === 'granted';
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const checkDueReminders = useCallback(() => {
+    const now = Date.now();
+    const dueNotes = notesRef.current.filter(
+      (n) =>
+        !n.deletedAt &&
+        !n.isArchived &&
+        typeof n.dueAt === 'number' &&
+        n.dueAt <= now &&
+        (!n.remindedAt || n.remindedAt < n.dueAt)
+    );
+
+    if (dueNotes.length === 0) return;
+
+    const triggeredIds = new Set(dueNotes.map((n) => n.id));
+    setNotes((prev) =>
+      prev.map((n) => (triggeredIds.has(n.id) ? { ...n, remindedAt: now } : n))
+    );
+
+    for (const note of dueNotes.slice(0, 3)) {
+      const title = note.title.trim() || 'DropKeep Note Reminder';
+      const body = note.isEncrypted
+        ? 'Encrypted reminder due now'
+        : (note.content || '').slice(0, 120) || 'Scheduled reminder due now';
+
+      if (window.electronAPI?.isElectron) {
+        window.electronAPI.showNotification({ title, body, noteId: note.id });
+      } else if (
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        if (navigator.serviceWorker?.controller) {
+          navigator.serviceWorker.controller.postMessage({
+            type: 'DROPKEEP_SHOW_NOTIFICATION',
+            title,
+            body,
+            noteId: note.id,
+          });
+        } else {
+          try {
+            const notif = new Notification(title, { body, tag: `dropkeep-due-${note.id}` });
+            notif.onclick = () => {
+              window.focus();
+              onOpenNote(note.id);
+            };
+          } catch {
+            // Fallback to toast below
+          }
+        }
+      }
+
+      notify(`Reminder due: ${title}`, 'info', {
+        label: 'Open Note',
+        onClick: () => onOpenNote(note.id),
+      });
+    }
+  }, [notesRef, notify, onOpenNote, setNotes]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    checkDueReminders();
+    const timer = window.setInterval(checkDueReminders, 25_000);
+    return () => window.clearInterval(timer);
+  }, [hydrated, notes, checkDueReminders]);
+
+  return { ensureNotificationPermission };
+}

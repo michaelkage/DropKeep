@@ -22,8 +22,20 @@ const SOURCES: Array<{
     detail: 'Parses Takeout .zip or .json files including checklists, labels, colors, pins, links, and media attachments.',
   },
   {
+    id: 'apple',
+    label: 'Apple Notes (.html / .zip)',
+    accept: '.html,.htm,.zip,text/html,application/zip',
+    detail: 'Converts Apple Notes HTML exports and archives cleanly into Markdown paragraphs, lists, and checklists.',
+  },
+  {
+    id: 'bear',
+    label: 'Bear (.bear2bk / .md)',
+    accept: '.bear2bk,.zip,.md,.markdown,application/zip',
+    detail: 'Maps Bear nested #parent/subtag hierarchies directly into DropKeep folders & subfolders plus attachments.',
+  },
+  {
     id: 'markdown',
-    label: 'Markdown / Obsidian / Apple Notes',
+    label: 'Markdown / Obsidian',
     accept: '.zip,.md,.markdown,.txt',
     detail: 'Imports .md/.txt files or .zip vaults, preserving directory hierarchy as DropKeep subfolders and frontmatter tags.',
   },
@@ -41,9 +53,9 @@ const SOURCES: Array<{
   },
   {
     id: 'dropkeep',
-    label: 'DropKeep Workspace Backup (.json)',
-    accept: '.json,application/json',
-    detail: 'Loads a dropkeep-workspace.json snapshot exported from Settings or created via the DropKeep CLI.',
+    label: 'DropKeep Workspace (.zip / .json)',
+    accept: '.zip,.json,application/zip,application/json',
+    detail: 'Loads a DropKeep .zip workspace archive (with attachments) or dropkeep-workspace.json backup snapshot.',
   },
 ];
 
@@ -63,7 +75,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 no-print"
       onClick={onClose}
     >
       <div
@@ -95,7 +107,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            All archives are parsed locally in your browser with automatic duplicate hashing and background semantic indexing—nothing is uploaded to an import server.
+            All archives are parsed locally on your device with automatic duplicate hashing and background semantic indexing—nothing is uploaded to an import server.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -189,7 +201,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 Using DropKeep from an AI agent or terminal?
               </p>
               <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                npm run cli -- import ./Takeout.zip --format keep --json
+                npm run cli -- import ./archive.zip --format {selectedFormat} --json
               </p>
             </div>
           </div>

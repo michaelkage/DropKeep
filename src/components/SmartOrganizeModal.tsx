@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, FolderInput, GitMerge, Link2, Lock, Sparkles, X } from 'lucide-react';
+import { Check, FolderInput, GitMerge, Link2, Lock, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { Note, SmartOrganizePlan } from '../types/note';
 
 interface SmartOrganizeModalProps {
@@ -8,6 +8,7 @@ interface SmartOrganizeModalProps {
   plan: SmartOrganizePlan | null;
   notes: Note[];
   error: string | null;
+  onRetry?: () => void;
   onClose: () => void;
   onApply: (selected: SmartOrganizePlan) => void;
 }
@@ -18,6 +19,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
   plan,
   notes,
   error,
+  onRetry,
   onClose,
   onApply,
 }) => {
@@ -105,8 +107,18 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
           )}
 
           {error && !loading && (
-            <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-4 text-sm text-rose-800 dark:text-rose-200">
-              {error}
+            <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-4 flex flex-wrap items-center justify-between gap-3 text-sm text-rose-800 dark:text-rose-200">
+              <span className="flex-1 min-w-[200px]">{error}</span>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="min-h-[34px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Retry Now
+                </button>
+              )}
             </div>
           )}
 

@@ -2,28 +2,60 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  CalendarClock,
   Check,
+  Columns2,
   Copy,
   Download,
   Eye,
   FileText,
   FolderInput,
+  GitCompare,
+  HelpCircle,
   History,
+  KeyRound,
+  Lightbulb,
   Link2,
   Lock,
   LockOpen,
   Paperclip,
   Pin,
   Plus,
+  Printer,
   RotateCcw,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import type { Attachment, FolderItem, Note, NoteColor, NoteVersion } from '../types/note';
-import { formatRelativeTime } from '../lib/heuristics';
-import { classifyNoteFolder, formatLivingNote } from '../lib/ai';
+import type {
+  AiClarificationOption,
+  AiClarificationQuestion,
+  AiSuggestedAddition,
+  Attachment,
+  FolderItem,
+  Note,
+  NoteColor,
+  NoteVersion,
+} from '../types/note';
+import {
+  applyClarificationAnswers,
+  applySuggestedAdditions,
+} from '../lib/aiCleanHelpers';
+import {
+  computeBacklinks,
+  extractWikiLinks,
+  formatDueAt,
+  formatRelativeTime,
+} from '../lib/heuristics';
+import {
+  classifyNoteFolder,
+  formatAiErrorForUser,
+  formatLivingNote,
+  isRetryableAiError,
+} from '../lib/ai';
 import { normalizeFolderPath } from '../lib/folders';
+import { computeLineDiff } from '../lib/diff';
+import { findRelatedNotesByEmbedding } from '../lib/searchEngine';
 import { saveAttachmentBlob } from '../lib/storage';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AttachmentItem } from './AttachmentPreview';
@@ -39,18 +71,61 @@ const COLOR_OPTIONS: Array<{ id: NoteColor; label: string; dot: string }> = [
   { id: 'slate', label: 'Slate', dot: 'bg-slate-400 dark:bg-slate-600' },
 ];
 
+const SLASH_COMMANDS = [
+  { id: 'todo', label: '/todo', hint: 'Action checkbox (- [ ] )', insert: '- [ ] ' },
+  { id: 'h2', label: '/h2', hint: 'Section heading (## )', insert: '## ' },
+  {
+    id: 'code',
+    label: '/code',
+    hint: 'Code fence block',
+    insert: '```\n\n```',
+    cursorBack: 4,
+  },
+  {
+    id: 'table',
+    label: '/table',
+    hint: '2-column Markdown table',
+    insert: '| Item | Notes |\n| --- | --- |\n|  |  |',
+  },
+  {
+    id: 'date',
+    label: '/date',
+    hint: "Insert today's ISO date",
+    insert: () => new Date().toISOString().slice(0, 10),
+  },
+  { id: 'hr', label: '/hr', hint: 'Horizontal divider (---)', insert: '\n---\n' },
+] as const;
+
+const REFINE_CHIPS = [
+  'Summarize attachments into tasks',
+  'Make concise',
+  'Extract key takeaways',
+  'Turn into action plan',
+];
+
+function toLocalDateTimeValue(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 interface NoteEditorModalProps {
   note: Note;
   allNotes: Note[];
   folders: FolderItem[];
   autoRunFormatOnAppend: boolean;
   proxyPin?: string;
+  isVaultLocked?: boolean;
+  onUnlockVault?: (passphrase: string) => Promise<boolean>;
+  onDecryptAttachmentBlob?: (attachment: Attachment) => Promise<Blob | undefined>;
+  onEnsureReminderPermission?: () => Promise<boolean>;
   onClose: () => void;
   onSave: (
     noteId: string,
     updates: Partial<Note>,
     historyReason?: NoteVersion['reason']
   ) => void;
+  onAttachFilesToNote?: (noteId: string, files: FileList) => Promise<void>;
   onRestoreVersion: (noteId: string, version: NoteVersion) => void;
   onToggleArchive: (noteId: string) => void;
   onMoveToTrash: (noteId: string) => void;
@@ -64,14 +139,21 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   folders,
   autoRunFormatOnAppend,
   proxyPin,
+  isVaultLocked = false,
+  onUnlockVault,
+  onDecryptAttachmentBlob,
+  onEnsureReminderPermission,
   onClose,
   onSave,
+  onAttachFilesToNote,
   onRestoreVersion,
   onToggleArchive,
   onMoveToTrash,
   onSelectNote,
   onNotify,
 }) => {
+  const isCipherLocked = Boolean(note.isEncrypted && isVaultLocked);
+
   const [title, setTitle] = useState(note.title);
   const [content, setContent] = useState(note.content);
   const [folder, setFolder] = useState(note.folder || 'Inbox');
@@ -80,18 +162,36 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [color, setColor] = useState<NoteColor>(note.color || 'default');
   const [isPinned, setIsPinned] = useState(note.isPinned);
   const [isLocked, setIsLocked] = useState(note.isLocked);
+  const [dueAt, setDueAt] = useState<number | null>(note.dueAt ?? null);
   const [attachments, setAttachments] = useState<Attachment[]>(note.attachments || []);
+  const [relatedNoteIds, setRelatedNoteIds] = useState<string[]>(note.relatedNoteIds || []);
 
-  const [viewMode, setViewMode] = useState<'interactive' | 'raw'>(
+  const [viewMode, setViewMode] = useState<'interactive' | 'split' | 'raw'>(
     note.isLocked ? 'raw' : 'interactive'
   );
   const [appendText, setAppendText] = useState('');
+  const [refinePrompt, setRefinePrompt] = useState('');
   const [showHistory, setShowHistory] = useState(false);
+  const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [formatting, setFormatting] = useState(false);
   const [classifying, setClassifying] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [vaultPassInput, setVaultPassInput] = useState('');
+  const [unlockingVault, setUnlockingVault] = useState(false);
+  const [aiError, setAiError] = useState<{
+    message: string;
+    retryAction: 'format' | 'classify' | null;
+  } | null>(null);
+  const [pendingQuestions, setPendingQuestions] = useState<AiClarificationQuestion[]>([]);
+  const [pendingAdditions, setPendingAdditions] = useState<AiSuggestedAddition[]>([]);
+  const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
+
+  // Wiki-link & slash-command popovers inside editor textarea
+  const [wikiTrigger, setWikiTrigger] = useState<{ start: number; query: string } | null>(null);
+  const [slashTrigger, setSlashTrigger] = useState<{ start: number; query: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setTitle(note.title);
@@ -102,10 +202,20 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setColor(note.color || 'default');
     setIsPinned(note.isPinned);
     setIsLocked(note.isLocked);
+    setDueAt(note.dueAt ?? null);
     setAttachments(note.attachments || []);
+    setRelatedNoteIds(note.relatedNoteIds || []);
     setViewMode(note.isLocked ? 'raw' : 'interactive');
     setShowHistory(false);
+    setDiffVersionId(null);
     setAppendText('');
+    setRefinePrompt('');
+    setAiError(null);
+    setPendingQuestions([]);
+    setPendingAdditions([]);
+    setCustomReplies({});
+    setWikiTrigger(null);
+    setSlashTrigger(null);
   }, [note]);
 
   const sortedFolderNames = useMemo(() => {
@@ -130,17 +240,35 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
   const normalizedFolder = normalizeFolderPath(folder);
 
+  const syncWikiLinkIds = (textVal: string, currentIds: string[]): string[] => {
+    const titles = extractWikiLinks(textVal).map((t) => t.toLowerCase());
+    if (titles.length === 0) return currentIds;
+    const set = new Set(currentIds);
+    for (const candidate of allNotes) {
+      if (candidate.id === note.id || candidate.deletedAt) continue;
+      if (candidate.title.trim() && titles.includes(candidate.title.trim().toLowerCase())) {
+        set.add(candidate.id);
+      }
+    }
+    return Array.from(set);
+  };
+
   const hasChanges =
-    title !== note.title ||
-    content !== note.content ||
-    normalizedFolder !== note.folder ||
-    tagsText !== note.tags.join(', ') ||
-    color !== note.color ||
-    isPinned !== note.isPinned ||
-    isLocked !== note.isLocked ||
-    attachments.length !== (note.attachments || []).length;
+    !isCipherLocked &&
+    (title !== note.title ||
+      content !== note.content ||
+      normalizedFolder !== note.folder ||
+      tagsText !== note.tags.join(', ') ||
+      color !== note.color ||
+      isPinned !== note.isPinned ||
+      isLocked !== note.isLocked ||
+      (dueAt ?? null) !== (note.dueAt ?? null) ||
+      attachments.length !== (note.attachments || []).length ||
+      relatedNoteIds.length !== (note.relatedNoteIds || []).length);
 
   const commitSave = (reason: NoteVersion['reason'] = 'manual') => {
+    if (isCipherLocked) return;
+    const syncedRelated = syncWikiLinkIds(content, relatedNoteIds);
     onSave(
       note.id,
       {
@@ -151,7 +279,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         color,
         isPinned,
         isLocked,
+        dueAt,
+        remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
         attachments,
+        relatedNoteIds: syncedRelated,
       },
       reason
     );
@@ -165,26 +296,205 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   };
 
   const handleToggleCheckbox = (lineIdx: number) => {
-    if (isLocked) return;
+    if (isLocked || isCipherLocked) return;
     const lines = content.split('\n');
     const line = lines[lineIdx];
     if (!line) return;
-    const updated = line.replace(/^(\s*-\s+\[)([ xX])(\]\s+.*)$/, (_, pre, state, post) => {
+    lines[lineIdx] = line.replace(/^(\s*-\s+\[)([ xX])(\]\s+.*)$/, (_, pre, state, post) => {
       return `${pre}${state.toLowerCase() === 'x' ? ' ' : 'x'}${post}`;
     });
-    lines[lineIdx] = updated;
     const nextContent = lines.join('\n');
     setContent(nextContent);
     onSave(note.id, { content: nextContent }, undefined);
   };
 
-  const runAiFormatting = async (sourceContent: string, reason: NoteVersion['reason'] = 'ai-format') => {
-    if (isLocked) {
+  const handleMoveChecklistLine = (lineIdx: number, direction: 'up' | 'down') => {
+    if (isLocked || isCipherLocked) return;
+    const lines = content.split('\n');
+    const targetIdx = direction === 'up' ? lineIdx - 1 : lineIdx + 1;
+    if (targetIdx < 0 || targetIdx >= lines.length) return;
+    const temp = lines[lineIdx];
+    lines[lineIdx] = lines[targetIdx];
+    lines[targetIdx] = temp;
+    const nextContent = lines.join('\n');
+    setContent(nextContent);
+    onSave(note.id, { content: nextContent }, undefined);
+  };
+
+  const handleClearCompleted = () => {
+    if (isLocked || isCipherLocked) return;
+    const filtered = content
+      .split('\n')
+      .filter((line) => !/^\s*-\s+\[[xX]\]\s+/.test(line));
+    const nextContent = filtered.join('\n');
+    setContent(nextContent);
+    onSave(note.id, { content: nextContent }, 'manual');
+    onNotify('Cleared completed checklist items.');
+  };
+
+  const updateTextareaTriggers = (val: string, cursorPos: number | null) => {
+    if (cursorPos === null || isLocked || isCipherLocked) {
+      setWikiTrigger(null);
+      setSlashTrigger(null);
+      return;
+    }
+    const before = val.slice(0, cursorPos);
+    const wikiMatch = /\[\[([^[\]\n]*)$/.exec(before);
+    if (wikiMatch) {
+      setWikiTrigger({
+        start: cursorPos - wikiMatch[0].length,
+        query: wikiMatch[1].toLowerCase(),
+      });
+      setSlashTrigger(null);
+      return;
+    }
+    setWikiTrigger(null);
+
+    const lineStart = before.lastIndexOf('\n') + 1;
+    const linePrefix = before.slice(lineStart);
+    const slashMatch = /^\/([a-z0-9-]*)$/i.exec(linePrefix);
+    if (slashMatch) {
+      setSlashTrigger({
+        start: lineStart,
+        query: slashMatch[1].toLowerCase(),
+      });
+    } else {
+      setSlashTrigger(null);
+    }
+  };
+
+  const wikiCandidates = useMemo(() => {
+    if (!wikiTrigger) return [];
+    const q = wikiTrigger.query.trim();
+    return allNotes
+      .filter((n) => {
+        if (n.id === note.id || n.deletedAt || n.isEncrypted) return false;
+        const label = (n.title || '').trim();
+        if (!label) return false;
+        return q ? label.toLowerCase().includes(q) : true;
+      })
+      .slice(0, 6);
+  }, [wikiTrigger, allNotes, note.id]);
+
+  const slashCandidates = useMemo(() => {
+    if (!slashTrigger) return [];
+    const q = slashTrigger.query;
+    return SLASH_COMMANDS.filter((cmd) => cmd.id.includes(q));
+  }, [slashTrigger]);
+
+  const applyWikiChoice = (target: Note) => {
+    const el = editorTextareaRef.current;
+    if (!wikiTrigger || !el) return;
+    const pos = el.selectionStart ?? content.length;
+    const linkTitle = target.title.trim() || 'Untitled Note';
+    const insertion = `[[${linkTitle}]]`;
+    const nextVal = content.slice(0, wikiTrigger.start) + insertion + content.slice(pos);
+    const nextPos = wikiTrigger.start + insertion.length;
+    const nextRelated = Array.from(new Set([...relatedNoteIds, target.id]));
+    setContent(nextVal);
+    setRelatedNoteIds(nextRelated);
+    setWikiTrigger(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  const applySlashCommand = (cmd: (typeof SLASH_COMMANDS)[number]) => {
+    const el = editorTextareaRef.current;
+    if (!slashTrigger || !el) return;
+    const pos = el.selectionStart ?? content.length;
+    const inserted = typeof cmd.insert === 'function' ? cmd.insert() : cmd.insert;
+    const nextVal = content.slice(0, slashTrigger.start) + inserted + content.slice(pos);
+    const backOffset = 'cursorBack' in cmd && typeof cmd.cursorBack === 'number' ? cmd.cursorBack : 0;
+    const nextPos = slashTrigger.start + inserted.length - backOffset;
+    setContent(nextVal);
+    setSlashTrigger(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  // Checklist & list Enter continuation + popover keyboard navigation
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape') {
+      if (wikiTrigger || slashTrigger) {
+        e.preventDefault();
+        setWikiTrigger(null);
+        setSlashTrigger(null);
+        return;
+      }
+    }
+    if ((e.key === 'Tab' || e.key === 'Enter') && wikiTrigger && wikiCandidates.length > 0) {
+      e.preventDefault();
+      applyWikiChoice(wikiCandidates[0]);
+      return;
+    }
+    if ((e.key === 'Tab' || e.key === 'Enter') && slashTrigger && slashCandidates.length > 0) {
+      e.preventDefault();
+      applySlashCommand(slashCandidates[0]);
+      return;
+    }
+
+    if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (isLocked || isCipherLocked) return;
+
+    const el = e.currentTarget;
+    const pos = el.selectionStart;
+    if (pos !== el.selectionEnd) return;
+
+    const before = content.slice(0, pos);
+    const after = content.slice(pos);
+    const lineStart = before.lastIndexOf('\n') + 1;
+    const currentLine = before.slice(lineStart);
+
+    const chkMatch = /^(\s*)-\s+\[([ xX])\]\s+(.*)$/.exec(currentLine);
+    if (chkMatch) {
+      e.preventDefault();
+      if (!chkMatch[3].trim()) {
+        const nextVal = before.slice(0, lineStart) + after;
+        setContent(nextVal);
+        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
+      } else {
+        const prefix = `\n${chkMatch[1]}- [ ] `;
+        const nextVal = before + prefix + after;
+        setContent(nextVal);
+        const nextPos = pos + prefix.length;
+        requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+      }
+      return;
+    }
+
+    const bulletMatch = /^(\s*)([-*])\s+(.*)$/.exec(currentLine);
+    if (bulletMatch) {
+      e.preventDefault();
+      if (!bulletMatch[3].trim()) {
+        const nextVal = before.slice(0, lineStart) + after;
+        setContent(nextVal);
+        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
+      } else {
+        const prefix = `\n${bulletMatch[1]}${bulletMatch[2]} `;
+        const nextVal = before + prefix + after;
+        setContent(nextVal);
+        const nextPos = pos + prefix.length;
+        requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+      }
+    }
+  };
+
+  const runAiFormatting = async (
+    sourceContent: string,
+    reason: NoteVersion['reason'] = 'ai-format',
+    userGuidance?: string
+  ) => {
+    if (isLocked || isCipherLocked) {
       onNotify('Exact Text Locked is enabled. Unlock the note to allow AI structuring.', 'error');
       return;
     }
     if (!sourceContent.trim()) return;
     setFormatting(true);
+    setAiError(null);
     try {
       const folderNames = folders.filter((f) => !f.deletedAt).map((f) => f.name);
       const draftNote: Note = {
@@ -193,12 +503,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         content: sourceContent,
         folder: normalizedFolder,
         tags: parseTags(tagsText),
+        attachments,
         isLocked,
       };
       const result = await formatLivingNote({
         note: draftNote,
         existingFolders: folderNames,
         proxyPin,
+        userGuidance,
       });
 
       const mergedTags = Array.from(
@@ -212,6 +524,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setFolder(nextFolder);
       setTagsText(mergedTags.join(', '));
       setViewMode('interactive');
+      setPendingQuestions(result.clarificationQuestions || []);
+      setPendingAdditions(result.suggestedAdditions || []);
+      setCustomReplies({});
+      if (userGuidance) setRefinePrompt('');
 
       onSave(
         note.id,
@@ -223,18 +539,91 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         },
         reason
       );
-      onNotify(result.summary || 'Note structured cleanly.');
+
+      const qCount = result.clarificationQuestions?.length || 0;
+      const aCount = result.suggestedAdditions?.length || 0;
+      if (qCount > 0 || aCount > 0) {
+        onNotify(
+          `Structured note — ${qCount} question(s) and ${aCount} suggested addition(s) ready to review.`
+        );
+      } else {
+        onNotify(result.summary || 'Note structured cleanly.');
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI formatting failed.';
+      const msg = formatAiErrorForUser(err, 'AI formatting failed.');
+      if (isRetryableAiError(err)) {
+        setAiError({ message: msg, retryAction: 'format' });
+      }
       onNotify(msg, 'error');
     } finally {
       setFormatting(false);
     }
   };
 
+  const handleResolveClarificationOption = (
+    question: AiClarificationQuestion,
+    option: AiClarificationOption
+  ) => {
+    const nextContent = applyClarificationAnswers({
+      baseContent: content,
+      questions: [question],
+      answers: { [question.id]: { optionId: option.id } },
+    });
+    if (nextContent !== content) {
+      setContent(nextContent);
+      onSave(note.id, { content: nextContent }, 'ai-clean');
+    }
+    setPendingQuestions((prev) => prev.filter((q) => q.id !== question.id));
+    onNotify(
+      option.action === 'keep'
+        ? 'Kept original text.'
+        : option.action === 'delete'
+        ? 'Removed confirmed section (backup saved in History).'
+        : 'Applied confirmed change (backup saved in History).'
+    );
+  };
+
+  const handleApplyCustomClarificationReply = async (question: AiClarificationQuestion) => {
+    const reply = (customReplies[question.id] || '').trim();
+    if (!reply) return;
+    const guidance = `Regarding "${question.question}" on snippet "${question.targetSnippet}": ${reply}`;
+    setPendingQuestions((prev) => prev.filter((q) => q.id !== question.id));
+    await runAiFormatting(content, 'ai-clean', guidance);
+  };
+
+  const handleAddSuggestionToNote = (addition: AiSuggestedAddition) => {
+    const nextContent = applySuggestedAdditions({
+      content,
+      additions: [addition],
+      selectedIds: [addition.id],
+    });
+    if (nextContent !== content) {
+      setContent(nextContent);
+      onSave(note.id, { content: nextContent }, 'ai-clean');
+    }
+    setPendingAdditions((prev) => prev.filter((a) => a.id !== addition.id));
+    onNotify(`Added "${addition.title}" to note.`);
+  };
+
+  const handleAddAllSuggestions = () => {
+    if (pendingAdditions.length === 0) return;
+    const nextContent = applySuggestedAdditions({
+      content,
+      additions: pendingAdditions,
+      selectedIds: pendingAdditions.map((a) => a.id),
+    });
+    if (nextContent !== content) {
+      setContent(nextContent);
+      onSave(note.id, { content: nextContent }, 'ai-clean');
+    }
+    setPendingAdditions([]);
+    onNotify('Added all suggested info to note.');
+  };
+
   const handleAutoClassifyFolder = async () => {
-    if (!title.trim() && !content.trim()) return;
+    if (isCipherLocked || (!title.trim() && !content.trim())) return;
     setClassifying(true);
+    setAiError(null);
     try {
       const result = await classifyNoteFolder({
         title,
@@ -254,7 +643,6 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setTagsText(mergedTags.join(', '));
       if (!title.trim() && nextTitle) setTitle(nextTitle);
 
-      // Notice: content is NEVER mutated here, so this is completely safe even when isLocked is true!
       onSave(note.id, {
         title: nextTitle,
         folder: nextFolder,
@@ -262,14 +650,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       });
       onNotify(`Sorted into ${nextFolder}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Auto-sort failed.', 'error');
+      const msg = formatAiErrorForUser(err, 'Auto-sort failed.');
+      if (isRetryableAiError(err)) {
+        setAiError({ message: msg, retryAction: 'classify' });
+      }
+      onNotify(msg, 'error');
     } finally {
       setClassifying(false);
     }
   };
 
   const handleAppend = async () => {
-    if (!appendText.trim() || isLocked) return;
+    if (!appendText.trim() || isLocked || isCipherLocked) return;
     const combined = content.trim()
       ? `${content.trim()}\n\n${appendText.trim()}`
       : appendText.trim();
@@ -284,6 +676,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   };
 
   const handleAttachFiles = async (fileList: FileList) => {
+    if (onAttachFilesToNote) {
+      await onAttachFilesToNote(note.id, fileList);
+      return;
+    }
     const added: Attachment[] = [];
     for (const file of Array.from(fileList)) {
       const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -311,10 +707,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
   const handleCopyContent = async () => {
     const text = title.trim() ? `${title.trim()}\n\n${content}` : content;
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-    onNotify('Copied note text to clipboard.');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+      onNotify('Copied note text to clipboard.');
+    } catch {
+      onNotify('Clipboard access blocked.', 'error');
+    }
   };
 
   const handleDownloadMarkdown = () => {
@@ -335,15 +735,61 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const relatedNotes = (note.relatedNoteIds || [])
-    .map((id) => allNotes.find((n) => n.id === id && !n.deletedAt))
-    .filter((n): n is Note => Boolean(n));
+  const handleUnlockAttempt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUnlockVault || !vaultPassInput) return;
+    setUnlockingVault(true);
+    try {
+      const ok = await onUnlockVault(vaultPassInput);
+      if (ok) {
+        setVaultPassInput('');
+      }
+    } finally {
+      setUnlockingVault(false);
+    }
+  };
+
+  const relatedNotes = useMemo(
+    () =>
+      relatedNoteIds
+        .map((id) => allNotes.find((n) => n.id === id && !n.deletedAt))
+        .filter((n): n is Note => Boolean(n)),
+    [relatedNoteIds, allNotes]
+  );
+
+  const backlinks = useMemo(
+    () => computeBacklinks({ ...note, title }, allNotes),
+    [note, title, allNotes]
+  );
+
+  const suggestedRelated = useMemo(
+    () =>
+      findRelatedNotesByEmbedding(
+        { ...note, relatedNoteIds },
+        allNotes,
+        4,
+        0.62
+      ),
+    [note, relatedNoteIds, allNotes]
+  );
+
+  const handleLinkSuggested = (targetId: string) => {
+    const next = Array.from(new Set([...relatedNoteIds, targetId]));
+    setRelatedNoteIds(next);
+    onSave(note.id, { relatedNoteIds: next });
+  };
+
+  const handleUnlinkRelated = (targetId: string) => {
+    const next = relatedNoteIds.filter((id) => id !== targetId);
+    setRelatedNoteIds(next);
+    onSave(note.id, { relatedNoteIds: next });
+  };
 
   const cardSurface = NOTE_COLOR_CLASSES[color || 'default'];
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm sm:p-4"
+      className="printable-note-backdrop fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm sm:p-4"
       onClick={handleClose}
     >
       <div
@@ -351,19 +797,20 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         aria-modal="true"
         aria-label="Edit note"
         onClick={(e) => e.stopPropagation()}
-        className={`relative flex flex-col w-full sm:max-w-3xl max-h-[94vh] sm:max-h-[88vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
+        className={`printable-note relative flex flex-col w-full sm:max-w-4xl max-h-[94vh] sm:max-h-[89vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
       >
         {/* Top Editor Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200/70 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 backdrop-blur-sm">
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200/70 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 backdrop-blur-sm">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              disabled={isCipherLocked}
               onClick={() => {
                 const next = !isLocked;
                 setIsLocked(next);
                 if (next) setViewMode('raw');
               }}
-              className={`min-h-[40px] px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-40 ${
                 isLocked
                   ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -373,7 +820,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               {isLocked ? 'Exact Text Locked' : 'Lock Text'}
             </button>
 
-            {!isLocked && (
+            {!isLocked && !isCipherLocked && (
               <div className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
                 <button
                   type="button"
@@ -386,6 +833,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 >
                   <Eye className="w-3.5 h-3.5" />
                   View
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('split')}
+                  className={`hidden md:inline-flex min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium items-center gap-1 transition-colors ${
+                    viewMode === 'split'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  Split
                 </button>
                 <button
                   type="button"
@@ -404,7 +863,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
-            {!isLocked && (
+            {!isLocked && !isCipherLocked && (
               <button
                 type="button"
                 disabled={formatting || !content.trim()}
@@ -416,28 +875,41 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => void handleCopyContent()}
-              title="Copy note text"
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-            </button>
+            {!isCipherLocked && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyContent()}
+                  title="Copy note text"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                </button>
 
-            <button
-              type="button"
-              onClick={handleDownloadMarkdown}
-              title="Download Markdown (.md)"
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Download className="w-4 h-4" />
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadMarkdown}
+                  title="Download Markdown (.md)"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Download className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  title="Print / Save PDF"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Printer className="w-4 h-4" />
+                </button>
+              </>
+            )}
 
             <button
               type="button"
               onClick={() => setShowHistory((h) => !h)}
-              title="View Original / History"
+              title="View Original / History & Diff"
               className={`min-h-[40px] px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1 text-xs font-medium transition-colors whitespace-nowrap ${
                 showHistory
                   ? 'bg-slate-200 dark:bg-slate-700 text-slate-900 dark:text-white'
@@ -474,267 +946,771 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
           </div>
         </div>
 
-        {/* Main Scrollable Body + Optional History Drawer */}
+        {/* Main Scrollable Body + Optional History/Diff Drawer */}
         <div className="flex-1 overflow-y-auto flex flex-col md:flex-row">
           <div className="flex-1 p-5 space-y-4 overflow-y-auto">
-            {isLocked && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-                <span className="flex items-center gap-2 font-medium">
-                  <Lock className="w-3.5 h-3.5 shrink-0" />
-                  Sacred Protection Active — AI formatting and AI merges are blocked on this note.
-                </span>
-              </div>
-            )}
-
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Note title"
-              className="w-full bg-transparent font-display text-xl font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
-            />
-
-            {viewMode === 'raw' || isLocked ? (
-              <textarea
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                rows={11}
-                placeholder="Write or paste anything..."
-                className={`w-full min-h-[220px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-950/40 p-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none ${
-                  isLocked ? 'font-mono text-[13px]' : ''
-                }`}
-              />
-            ) : (
-              <div className="min-h-[180px] rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-4">
-                {content.trim() ? (
-                  <MarkdownChecklistView
-                    content={content}
-                    onToggleCheckbox={handleToggleCheckbox}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('raw')}
-                    className="text-sm text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
-                  >
-                    Click to write note content...
-                  </button>
-                )}
-              </div>
-            )}
-
-            {!isLocked && (
-              <div className="flex items-center gap-2 pt-1">
-                <input
-                  type="text"
-                  value={appendText}
-                  onChange={(e) => setAppendText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleAppend();
-                    }
-                  }}
-                  placeholder={
-                    autoRunFormatOnAppend
-                      ? 'Quick append (auto-structures with Gemini)...'
-                      : 'Quick append a line, link, or checklist item...'
-                  }
-                  className="flex-1 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={!appendText.trim() || formatting}
-                  onClick={() => void handleAppend()}
-                  className="min-h-[42px] px-3.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-4 h-4" />
-                  Append
-                </button>
-              </div>
-            )}
-
-            {(attachments.length > 0 || !note.deletedAt) && (
-              <div className="space-y-2 pt-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Attachments ({attachments.length})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                  >
-                    <Paperclip className="w-3.5 h-3.5" />
-                    Add files
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      if (e.target.files) void handleAttachFiles(e.target.files);
-                      e.target.value = '';
-                    }}
-                  />
-                </div>
-                {attachments.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {attachments.map((att) => (
-                      <AttachmentItem
-                        key={att.id}
-                        attachment={att}
-                        onRemove={handleRemoveAttachment}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {relatedNotes.length > 0 && (
-              <div className="pt-2 space-y-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  <Link2 className="w-3.5 h-3.5" />
-                  Related Notes
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {relatedNotes.map((rel) => (
+            {aiError && !isCipherLocked && (
+              <div
+                role="alert"
+                className="no-print rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <span className="flex-1 min-w-[200px]">{aiError.message}</span>
+                <div className="flex items-center gap-1.5">
+                  {aiError.retryAction === 'format' && (
                     <button
-                      key={rel.id}
                       type="button"
-                      onClick={() => {
-                        if (hasChanges) commitSave('manual');
-                        onSelectNote(rel);
-                      }}
-                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500 transition-colors"
+                      disabled={formatting}
+                      onClick={() => void runAiFormatting(content, 'ai-format')}
+                      className="h-7 px-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold inline-flex items-center gap-1"
                     >
-                      {rel.title || 'Untitled Note'} · {rel.folder}
+                      <RotateCcw className="w-3 h-3" />
+                      Retry
                     </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Folder / Subfolder, Auto-Sort, Tags, Color Controls */}
-            <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    Folder / Subfolder
-                  </label>
-                  <div className="flex items-center gap-2">
+                  )}
+                  {aiError.retryAction === 'classify' && (
                     <button
                       type="button"
                       disabled={classifying}
                       onClick={() => void handleAutoClassifyFolder()}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
+                      className="h-7 px-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold inline-flex items-center gap-1"
                     >
-                      <FolderInput className="w-3 h-3" />
-                      {classifying ? 'Routing...' : 'Auto-sort'}
+                      <RotateCcw className="w-3 h-3" />
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Dismiss alert"
+                    onClick={() => setAiError(null)}
+                    className="h-7 w-7 inline-flex items-center justify-center rounded-lg hover:bg-amber-200/50 dark:hover:bg-amber-900/50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isCipherLocked ? (
+              <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-6 space-y-4 text-center max-w-md mx-auto my-6">
+                <div className="w-11 h-11 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center mx-auto">
+                  <KeyRound className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Encrypted Sacred Note
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Enter your Sacred Vault passphrase to decrypt and view or edit this note in memory.
+                  </p>
+                </div>
+                <form onSubmit={(e) => void handleUnlockAttempt(e)} className="flex gap-2">
+                  <input
+                    type="password"
+                    autoFocus
+                    value={vaultPassInput}
+                    onChange={(e) => setVaultPassInput(e.target.value)}
+                    placeholder="Vault passphrase"
+                    className="flex-1 min-h-[40px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    disabled={unlockingVault || !vaultPassInput}
+                    className="min-h-[40px] px-4 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-semibold"
+                  >
+                    {unlockingVault ? 'Unlocking...' : 'Unlock'}
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <>
+                {isLocked && (
+                  <div className="no-print flex items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                    <span className="flex items-center gap-2 font-medium">
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                      Sacred Protection Active — AI formatting and AI merges are blocked on this note.
+                    </span>
+                  </div>
+                )}
+
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Note title"
+                  className="w-full bg-transparent font-display text-xl font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                />
+
+                {viewMode === 'split' && !isLocked ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 relative">
+                    <div className="relative">
+                      <textarea
+                        ref={editorTextareaRef}
+                        value={content}
+                        onChange={(e) => {
+                          setContent(e.target.value);
+                          updateTextareaTriggers(e.target.value, e.target.selectionStart);
+                        }}
+                        onClick={(e) =>
+                          updateTextareaTriggers(content, e.currentTarget.selectionStart)
+                        }
+                        onKeyUp={(e) =>
+                          updateTextareaTriggers(content, e.currentTarget.selectionStart)
+                        }
+                        onKeyDown={handleTextareaKeyDown}
+                        rows={13}
+                        placeholder="Markdown, [[Wiki-Links]], /commands, checklists..."
+                        className="w-full min-h-[260px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-950/50 p-3.5 leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none font-mono text-[13px]"
+                      />
+                    </div>
+                    <div className="min-h-[260px] max-h-[420px] overflow-y-auto rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-3.5">
+                      {content.trim() ? (
+                        <MarkdownChecklistView
+                          content={content}
+                          onToggleCheckbox={handleToggleCheckbox}
+                          onMoveChecklistLine={handleMoveChecklistLine}
+                          onClearCompleted={handleClearCompleted}
+                        />
+                      ) : (
+                        <p className="text-xs text-slate-400">Live preview appears here...</p>
+                      )}
+                    </div>
+                  </div>
+                ) : viewMode === 'raw' || isLocked ? (
+                  <div className="relative">
+                    <textarea
+                      ref={editorTextareaRef}
+                      value={content}
+                      onChange={(e) => {
+                        setContent(e.target.value);
+                        updateTextareaTriggers(e.target.value, e.target.selectionStart);
+                      }}
+                      onClick={(e) =>
+                        updateTextareaTriggers(content, e.currentTarget.selectionStart)
+                      }
+                      onKeyUp={(e) =>
+                        updateTextareaTriggers(content, e.currentTarget.selectionStart)
+                      }
+                      onKeyDown={handleTextareaKeyDown}
+                      rows={11}
+                      placeholder="Write or paste anything... Type [[ to link a note or / on a new line for templates"
+                      className={`w-full min-h-[220px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-950/40 p-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none ${
+                        isLocked ? 'font-mono text-[13px]' : ''
+                      }`}
+                    />
+                  </div>
+                ) : (
+                  <div className="min-h-[180px] rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-4">
+                    {content.trim() ? (
+                      <MarkdownChecklistView
+                        content={content}
+                        onToggleCheckbox={handleToggleCheckbox}
+                        onMoveChecklistLine={handleMoveChecklistLine}
+                        onClearCompleted={handleClearCompleted}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('raw')}
+                        className="text-sm text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+                      >
+                        Click to write note content...
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Wiki-Links & Slash Command Popover Menus */}
+                {wikiTrigger && wikiCandidates.length > 0 && (
+                  <div className="no-print rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 shadow-lg p-1.5 space-y-0.5 max-w-sm">
+                    <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Link Note (Tab / Enter)
+                    </p>
+                    {wikiCandidates.map((cand) => (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyWikiChoice(cand);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-blue-50 dark:hover:bg-blue-950/50 flex items-center justify-between gap-2"
+                      >
+                        <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                          {cand.title}
+                        </span>
+                        <span className="text-[11px] text-slate-400 shrink-0">{cand.folder}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {slashTrigger && slashCandidates.length > 0 && (
+                  <div className="no-print rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg p-1.5 space-y-0.5 max-w-sm">
+                    <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Slash Commands (Tab / Enter)
+                    </p>
+                    {slashCandidates.map((cmd) => (
+                      <button
+                        key={cmd.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applySlashCommand(cmd);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between gap-3"
+                      >
+                        <span className="font-mono font-semibold text-blue-600 dark:text-blue-400">
+                          {cmd.label}
+                        </span>
+                        <span className="text-[11px] text-slate-500 truncate">{cmd.hint}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {!isLocked && (
+                  <div className="no-print space-y-2 pt-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={appendText}
+                        onChange={(e) => setAppendText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleAppend();
+                          }
+                        }}
+                        placeholder={
+                          autoRunFormatOnAppend
+                            ? 'Quick append (auto-structures with Gemini)...'
+                            : 'Quick append a line, link, or checklist item...'
+                        }
+                        className="flex-1 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!appendText.trim() || formatting}
+                        onClick={() => void handleAppend()}
+                        className="min-h-[42px] px-3.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Append
+                      </button>
+                    </div>
+
+                    {/* M15 Multi-turn Contextual AI Refinement Bar */}
+                    {content.trim() && (
+                      <div className="rounded-xl border border-blue-200/70 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 p-2.5 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={refinePrompt}
+                            onChange={(e) => setRefinePrompt(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && refinePrompt.trim()) {
+                                e.preventDefault();
+                                void runAiFormatting(content, 'ai-format', refinePrompt.trim());
+                              }
+                            }}
+                            placeholder="Refine with AI... (asks follow-up using note + attachment OCR context)"
+                            className="flex-1 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={formatting || !refinePrompt.trim()}
+                            onClick={() =>
+                              void runAiFormatting(content, 'ai-format', refinePrompt.trim())
+                            }
+                            className="min-h-[34px] px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            Refine
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {REFINE_CHIPS.map((chip) => (
+                            <button
+                              key={chip}
+                              type="button"
+                              disabled={formatting}
+                              onClick={() => void runAiFormatting(content, 'ai-format', chip)}
+                              className="px-2 py-0.5 rounded-md border border-blue-200/80 dark:border-blue-800 bg-white/80 dark:bg-slate-900 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:border-blue-500 disabled:opacity-40"
+                            >
+                              {chip}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!isLocked && (pendingQuestions.length > 0 || pendingAdditions.length > 0) && (
+                  <div className="no-print space-y-3 pt-1">
+                    {pendingQuestions.length > 0 && (
+                      <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                            <HelpCircle className="w-4 h-4 shrink-0" />
+                            AI asks before deleting or changing ({pendingQuestions.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPendingQuestions([])}
+                            className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+
+                        <div className="space-y-3">
+                          {pendingQuestions.map((q) => (
+                            <div
+                              key={q.id}
+                              className="pt-2.5 first:pt-0 border-t first:border-t-0 border-amber-200/80 dark:border-amber-800/60 space-y-2"
+                            >
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                {q.question}
+                              </p>
+                              {q.reason && (
+                                <p className="text-xs text-slate-600 dark:text-slate-300">
+                                  {q.reason}
+                                </p>
+                              )}
+                              {q.targetSnippet && (
+                                <pre className="whitespace-pre-wrap break-words rounded-md border border-amber-200 dark:border-amber-900 bg-white/80 dark:bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                                  {q.targetSnippet}
+                                </pre>
+                              )}
+                              <div className="flex flex-wrap gap-1.5">
+                                {q.options.map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => handleResolveClarificationOption(q, opt)}
+                                    className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                                      opt.action === 'delete'
+                                        ? 'border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50'
+                                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={customReplies[q.id] || ''}
+                                  onChange={(e) =>
+                                    setCustomReplies((prev) => ({
+                                      ...prev,
+                                      [q.id]: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleApplyCustomClarificationReply(q);
+                                    }
+                                  }}
+                                  placeholder="Or reply to AI with specific instructions..."
+                                  className="flex-1 min-h-[34px] rounded-lg border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={formatting || !(customReplies[q.id] || '').trim()}
+                                  onClick={() => void handleApplyCustomClarificationReply(q)}
+                                  className="min-h-[34px] px-3 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
+                                >
+                                  Apply Reply
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {pendingAdditions.length > 0 && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                            <Lightbulb className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                            Suggested info to add ({pendingAdditions.length})
+                          </span>
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={handleAddAllSuggestions}
+                              className="font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              Add all
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingAdditions([])}
+                              className="font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          {pendingAdditions.map((add) => (
+                            <div
+                              key={add.id}
+                              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 flex items-start justify-between gap-3"
+                            >
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                    {add.title}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-400">
+                                    ·
+                                  </span>
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {add.category.replace('-', ' ')}
+                                  </span>
+                                </div>
+                                {add.reason && (
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {add.reason}
+                                  </p>
+                                )}
+                                <pre className="whitespace-pre-wrap break-words rounded bg-slate-50 dark:bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                                  {add.contentToAdd}
+                                </pre>
+                              </div>
+                              <div className="flex flex-col gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddSuggestionToNote(add)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  Add
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPendingAdditions((prev) =>
+                                      prev.filter((item) => item.id !== add.id)
+                                    )
+                                  }
+                                  className="text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 text-center"
+                                >
+                                  Ignore
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(attachments.length > 0 || !note.deletedAt) && (
+                  <div className="space-y-2 pt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        Attachments ({attachments.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="no-print inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        <Paperclip className="w-3.5 h-3.5" />
+                        Add files
+                      </button>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files) void handleAttachFiles(e.target.files);
+                          e.target.value = '';
+                        }}
+                      />
+                    </div>
+                    {attachments.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {attachments.map((att) => (
+                          <AttachmentItem
+                            key={att.id}
+                            attachment={att}
+                            isVaultLocked={isVaultLocked}
+                            onDecryptBlob={onDecryptAttachmentBlob}
+                            onRemove={handleRemoveAttachment}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(relatedNotes.length > 0 || backlinks.length > 0 || suggestedRelated.length > 0) && (
+                  <div className="no-print pt-2 space-y-2.5">
+                    {relatedNotes.length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <Link2 className="w-3.5 h-3.5" />
+                          Linked Notes
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          {relatedNotes.map((rel) => (
+                            <div
+                              key={rel.id}
+                              className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800/80 overflow-hidden"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (hasChanges) commitSave('manual');
+                                  onSelectNote(rel);
+                                }}
+                                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400"
+                              >
+                                {rel.title || 'Untitled Note'} · {rel.folder}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleUnlinkRelated(rel.id)}
+                                title="Unlink note"
+                                className="pr-2 pl-1 py-1.5 text-slate-400 hover:text-rose-500"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {backlinks.length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <Link2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          Backlinks ({backlinks.length})
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          {backlinks.map((bl) => (
+                            <button
+                              key={bl.id}
+                              type="button"
+                              onClick={() => {
+                                if (hasChanges) commitSave('manual');
+                                onSelectNote(bl);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-emerald-950/25 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:border-emerald-400"
+                            >
+                              {bl.title || 'Untitled Note'} · {bl.folder}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {suggestedRelated.length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          <Sparkles className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                          Discover Related Notes (semantic similarity)
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          {suggestedRelated.map(({ note: candidate, similarity }) => (
+                            <button
+                              key={candidate.id}
+                              type="button"
+                              onClick={() => handleLinkSuggested(candidate.id)}
+                              className="px-2.5 py-1 rounded-lg border border-dashed border-blue-300 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/30 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100/60 dark:hover:bg-blue-950/60 inline-flex items-center gap-1.5"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>{candidate.title || 'Untitled Note'}</span>
+                              <span className="opacity-70 tabular-nums">
+                                {Math.round(similarity * 100)}%
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Folder / Subfolder, Auto-Sort, Tags, Reminder & Color Controls */}
+                <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Folder / Subfolder
+                      </label>
+                      <div className="no-print flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={classifying}
+                          onClick={() => void handleAutoClassifyFolder()}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
+                        >
+                          <FolderInput className="w-3 h-3" />
+                          {classifying ? 'Routing...' : 'Auto-sort'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCustomFolderMode((m) => !m)}
+                          className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                        >
+                          {customFolderMode ? 'List' : 'New path'}
+                        </button>
+                      </div>
+                    </div>
+                    {customFolderMode ? (
+                      <input
+                        type="text"
+                        value={folder}
+                        onChange={(e) => setFolder(e.target.value)}
+                        placeholder="e.g. Work/Projects"
+                        className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
+                      />
+                    ) : (
+                      <select
+                        value={folder}
+                        onChange={(e) => setFolder(e.target.value)}
+                        className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
+                      >
+                        {sortedFolderNames.map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      Tags (comma separated)
+                    </label>
+                    <input
+                      type="text"
+                      value={tagsText}
+                      onChange={(e) => setTagsText(e.target.value)}
+                      placeholder="ideas, links, tasks"
+                      className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+                        <CalendarClock className="w-3 h-3" />
+                        Reminder
+                      </label>
+                      {dueAt !== null && (
+                        <button
+                          type="button"
+                          onClick={() => setDueAt(null)}
+                          className="no-print text-[11px] font-medium text-rose-500 hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="datetime-local"
+                      value={dueAt ? toLocalDateTimeValue(dueAt) : ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) {
+                          setDueAt(null);
+                        } else {
+                          const ms = new Date(val).getTime();
+                          if (Number.isFinite(ms)) {
+                            setDueAt(ms);
+                            void onEnsureReminderPermission?.();
+                          }
+                        }
+                      }}
+                      className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
+                    />
+                    {dueAt !== null && (
+                      <p
+                        className={`mt-0.5 text-[11px] tabular-nums ${
+                          dueAt < Date.now()
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-blue-600 dark:text-blue-400'
+                        }`}
+                      >
+                        {formatDueAt(dueAt).overdue ? 'Overdue: ' : 'Due: '}
+                        {formatDueAt(dueAt).label}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="no-print flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2">
+                    {COLOR_OPTIONS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        aria-label={`Set color ${c.label}`}
+                        onClick={() => setColor(c.id)}
+                        className={`w-7 h-7 rounded-full border transition-transform ${c.dot} ${
+                          color === c.id
+                            ? 'ring-2 ring-blue-600 ring-offset-2 dark:ring-offset-slate-900 scale-110'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      />
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleArchive(note.id);
+                        onClose();
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                    >
+                      {note.isArchived ? (
+                        <>
+                          <ArchiveRestore className="w-4 h-4" />
+                          Unarchive
+                        </>
+                      ) : (
+                        <>
+                          <Archive className="w-4 h-4" />
+                          Archive
+                        </>
+                      )}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCustomFolderMode((m) => !m)}
-                      className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                      onClick={() => {
+                        onMoveToTrash(note.id);
+                        onClose();
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1.5"
                     >
-                      {customFolderMode ? 'List' : 'New path'}
+                      <Trash2 className="w-4 h-4" />
+                      Trash
                     </button>
                   </div>
                 </div>
-                {customFolderMode ? (
-                  <input
-                    type="text"
-                    value={folder}
-                    onChange={(e) => setFolder(e.target.value)}
-                    placeholder="e.g. Work/Projects"
-                    className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
-                  />
-                ) : (
-                  <select
-                    value={folder}
-                    onChange={(e) => setFolder(e.target.value)}
-                    className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
-                  >
-                    {sortedFolderNames.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                  Tags (comma separated)
-                </label>
-                <input
-                  type="text"
-                  value={tagsText}
-                  onChange={(e) => setTagsText(e.target.value)}
-                  placeholder="ideas, links, tasks"
-                  className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm text-slate-800 dark:text-slate-100"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2">
-                {COLOR_OPTIONS.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    aria-label={`Set color ${c.label}`}
-                    onClick={() => setColor(c.id)}
-                    className={`w-7 h-7 rounded-full border transition-transform ${c.dot} ${
-                      color === c.id
-                        ? 'ring-2 ring-blue-600 ring-offset-2 dark:ring-offset-slate-900 scale-110'
-                        : 'border-slate-300 dark:border-slate-600'
-                    }`}
-                  />
-                ))}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleArchive(note.id);
-                    onClose();
-                  }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
-                >
-                  {note.isArchived ? (
-                    <>
-                      <ArchiveRestore className="w-4 h-4" />
-                      Unarchive
-                    </>
-                  ) : (
-                    <>
-                      <Archive className="w-4 h-4" />
-                      Archive
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onMoveToTrash(note.id);
-                    onClose();
-                  }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1.5"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  Trash
-                </button>
-              </div>
-            </div>
+              </>
+            )}
           </div>
 
           {showHistory && (
-            <aside className="w-full md:w-80 border-t md:border-t-0 md:border-l border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/70 p-4 overflow-y-auto space-y-3">
+            <aside className="no-print w-full md:w-84 border-t md:border-t-0 md:border-l border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/70 p-4 overflow-y-auto space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Original &amp; Version History
@@ -748,50 +1724,91 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                 </button>
               </div>
 
-              {(!note.history || note.history.length === 0) ? (
+              {!note.history || note.history.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   Snapshots are saved automatically before every manual edit, merge, AI structure, or Smart Organize change.
                 </p>
               ) : (
                 <div className="space-y-2.5">
-                  {note.history.map((ver) => (
-                    <div
-                      key={ver.id}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-slate-700 dark:text-slate-200 capitalize">
-                          {ver.reason.replace('-', ' ')}
-                        </span>
-                        <span className="text-slate-400 tabular-nums">
-                          {formatRelativeTime(ver.timestamp)}
-                        </span>
-                      </div>
-                      {ver.title && (
-                        <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-                          {ver.title}
-                        </p>
-                      )}
-                      <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-2 rounded-lg">
-                        {ver.content || '(empty)'}
-                      </pre>
-                      <button
-                        type="button"
-                        onClick={() => onRestoreVersion(note.id, ver)}
-                        className="w-full min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 inline-flex items-center justify-center gap-1.5 transition-colors"
+                  {note.history.map((ver) => {
+                    const showingDiff = diffVersionId === ver.id;
+                    const diffLines = showingDiff ? computeLineDiff(ver.content, content) : [];
+                    return (
+                      <div
+                        key={ver.id}
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Restore this version
-                      </button>
-                    </div>
-                  ))}
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-700 dark:text-slate-200 capitalize">
+                            {ver.reason.replace('-', ' ')}
+                          </span>
+                          <span className="text-slate-400 tabular-nums">
+                            {formatRelativeTime(ver.timestamp)}
+                          </span>
+                        </div>
+                        {ver.title && (
+                          <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {ver.title}
+                          </p>
+                        )}
+
+                        {!isCipherLocked && (
+                          <button
+                            type="button"
+                            onClick={() => setDiffVersionId(showingDiff ? null : ver.id)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            <GitCompare className="w-3 h-3" />
+                            {showingDiff ? 'Show Raw Snapshot' : 'Compare Diff vs Current'}
+                          </button>
+                        )}
+
+                        {showingDiff ? (
+                          <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2 font-mono text-[11px] space-y-0.5">
+                            {diffLines.map((dl, dIdx) => (
+                              <div
+                                key={dIdx}
+                                className={
+                                  dl.type === 'added'
+                                    ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 px-1 rounded'
+                                    : dl.type === 'removed'
+                                    ? 'bg-rose-500/15 text-rose-800 dark:text-rose-300 px-1 rounded'
+                                    : 'text-slate-500 dark:text-slate-400 px-1'
+                                }
+                              >
+                                <span className="select-none mr-1.5 opacity-70">
+                                  {dl.type === 'added' ? '+' : dl.type === 'removed' ? '-' : ' '}
+                                </span>
+                                <span className="whitespace-pre-wrap break-words">{dl.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-2 rounded-lg">
+                            {ver.content || '(empty)'}
+                          </pre>
+                        )}
+
+                        {!isCipherLocked && (
+                          <button
+                            type="button"
+                            onClick={() => onRestoreVersion(note.id, ver)}
+                            className="w-full min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 inline-flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Restore this version
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </aside>
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-slate-200/70 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 backdrop-blur-sm">
+        <div className="no-print flex items-center justify-between gap-3 px-4 py-3 border-t border-slate-200/70 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 backdrop-blur-sm">
           <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             Updated {formatRelativeTime(note.updatedAt)}
           </span>

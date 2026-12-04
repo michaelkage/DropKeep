@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Archive,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   DatabaseZap,
@@ -10,20 +11,24 @@ import {
   Hash,
   Inbox,
   Layers,
+  Pencil,
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { FolderItem, Note } from '../types/note';
 import {
   buildFolderTree,
+  isFolderOrDescendant,
   type FolderSortMode,
   type FolderTreeNode,
 } from '../lib/folders';
 
 export type SidebarFilter =
   | { type: 'all' }
+  | { type: 'upcoming' }
   | { type: 'folder'; folder: string }
   | { type: 'tag'; tag: string }
   | { type: 'archived' }
@@ -40,9 +45,13 @@ interface SidebarProps {
   folderSort: FolderSortMode;
   onChangeFolderSort: (mode: FolderSortMode) => void;
   onCreateFolder: (path: string) => void;
+  onRenameFolder: (oldPath: string, newPath: string) => void;
+  onReparentFolder?: (oldPath: string, newParentPath: string | null) => void;
+  onDropNoteToFolder: (noteId: string, folderPath: string) => void;
   onDeleteFolder: (path: string) => void;
   onAutoSortInbox: () => void;
   autoSortingInbox: boolean;
+  onOpenAutoClean: () => void;
   onOpenImportModal: () => void;
   importingNotes: boolean;
   backfillProgress: { done: number; total: number } | null;
@@ -60,9 +69,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   folderSort,
   onChangeFolderSort,
   onCreateFolder,
+  onRenameFolder,
+  onReparentFolder,
+  onDropNoteToFolder,
   onDeleteFolder,
   onAutoSortInbox,
   autoSortingInbox,
+  onOpenAutoClean,
   onOpenImportModal,
   importingNotes,
   backfillProgress,
@@ -70,12 +83,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const [creatingParent, setCreatingParent] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [dragOverPath, setDragOverPath] = useState<string | null>(null);
+  const [draggingFolderPath, setDraggingFolderPath] = useState<string | null>(null);
   const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(new Set());
 
   const activeNotes = useMemo(
     () => notes.filter((n) => !n.deletedAt && !n.isArchived),
     [notes]
   );
+  const upcomingCount = useMemo(
+    () => activeNotes.filter((n) => typeof n.dueAt === 'number' && Number.isFinite(n.dueAt)).length,
+    [activeNotes]
+  );
+  const overdueCount = useMemo(() => {
+    const now = Date.now();
+    return activeNotes.filter(
+      (n) => typeof n.dueAt === 'number' && Number.isFinite(n.dueAt) && n.dueAt < now
+    ).length;
+  }, [activeNotes]);
   const archivedCount = useMemo(
     () => notes.filter((n) => !n.deletedAt && n.isArchived).length,
     [notes]
@@ -92,6 +119,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     () =>
       activeNotes.filter(
         (n) =>
+          !n.isEncrypted &&
           (!n.embedding || n.embedding.length === 0) &&
           (n.title.trim() || n.content.trim()).length >= 10
       ).length,
@@ -135,6 +163,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
+  const handleCommitRename = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingPath) return;
+    const cleaned = renameValue.trim().replace(/^\/+|\/+$/g, '');
+    if (cleaned && cleaned !== renamingPath) {
+      onRenameFolder(renamingPath, cleaned);
+    }
+    setRenamingPath(null);
+    setRenameValue('');
+  };
+
   const toggleNodeCollapse = (path: string) => {
     setCollapsedNodes((prev) => {
       const next = new Set(prev);
@@ -142,6 +181,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       else next.add(path);
       return next;
     });
+  };
+
+  const canDropFolderOnTarget = (srcPath: string | null, targetPath: string): boolean => {
+    if (!srcPath || !onReparentFolder) return false;
+    if (srcPath === 'Inbox' || targetPath === 'Inbox') return false;
+    if (isFolderOrDescendant(targetPath, srcPath)) return false;
+    return true;
   };
 
   const navItemClass = (active: boolean) =>
@@ -156,83 +202,169 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const hasChildren = node.children.length > 0;
     const isCollapsed = collapsedNodes.has(node.path);
     const isInbox = node.path === 'Inbox';
+    const isDragOver = dragOverPath === node.path;
     const Icon = isInbox ? Inbox : isActive ? FolderOpen : Folder;
 
     return (
       <div key={node.path}>
-        <div
-          className={`group flex items-center gap-1 rounded-xl pr-1 transition-colors ${
-            isActive
-              ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
-              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
-          }`}
-          style={{ paddingLeft: `${8 + node.depth * 14}px` }}
-        >
-          {hasChildren ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleNodeCollapse(node.path);
-              }}
-              aria-label={isCollapsed ? `Expand ${node.name}` : `Collapse ${node.name}`}
-              className="w-6 h-8 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
-            >
-              {isCollapsed ? (
-                <ChevronRight className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-          ) : (
-            <span className="w-4 shrink-0" />
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              onSelectFilter({ type: 'folder', folder: node.path });
-              onCloseMobile();
-            }}
-            className="flex-1 min-w-0 min-h-[38px] py-1 flex items-center gap-2 text-left text-sm font-medium"
+        {renamingPath === node.path ? (
+          <form
+            onSubmit={handleCommitRename}
+            style={{ paddingLeft: `${12 + node.depth * 14}px` }}
+            className="pr-1.5 py-1 flex items-center gap-1"
           >
-            <Icon className="w-4 h-4 shrink-0 opacity-85" />
-            <span className="truncate">{node.name}</span>
-          </button>
-
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setCreatingParent(node.path);
-                setNewFolderName('');
+            <input
+              type="text"
+              autoFocus
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setRenamingPath(null);
+                  setRenameValue('');
+                }
               }}
-              title={`Add subfolder in ${node.name}`}
-              className="w-7 h-7 flex items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/60 dark:hover:bg-slate-900/60 transition-opacity"
+              aria-label={`Rename folder ${node.path}`}
+              className="flex-1 min-w-0 min-h-[34px] rounded-lg border border-blue-500 bg-white dark:bg-slate-900 px-2 text-xs text-slate-800 dark:text-slate-100 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="min-h-[34px] px-2 rounded-lg bg-blue-600 text-white text-[11px] font-semibold"
             >
-              <FolderPlus className="w-3.5 h-3.5" />
+              Save
             </button>
-
-            {!isInbox && (
+          </form>
+        ) : (
+          <div
+            draggable={!isInbox && renamingPath !== node.path && Boolean(onReparentFolder)}
+            onDragStart={(e) => {
+              if (isInbox || !onReparentFolder) return;
+              e.stopPropagation();
+              e.dataTransfer.setData('text/dropkeep-folder-path', node.path);
+              e.dataTransfer.effectAllowed = 'move';
+              setDraggingFolderPath(node.path);
+            }}
+            onDragEnd={() => {
+              setDraggingFolderPath(null);
+              setDragOverPath(null);
+            }}
+            onDragOver={(e) => {
+              const hasNote = e.dataTransfer.types.includes('text/dropkeep-note-id');
+              const hasFolder = e.dataTransfer.types.includes('text/dropkeep-folder-path');
+              if (hasNote || (hasFolder && canDropFolderOnTarget(draggingFolderPath, node.path))) {
+                e.preventDefault();
+                setDragOverPath(node.path);
+              }
+            }}
+            onDragLeave={() => {
+              setDragOverPath((cur) => (cur === node.path ? null : cur));
+            }}
+            onDrop={(e) => {
+              const folderSrc = e.dataTransfer.getData('text/dropkeep-folder-path');
+              const noteId = e.dataTransfer.getData('text/dropkeep-note-id');
+              setDragOverPath(null);
+              setDraggingFolderPath(null);
+              if (folderSrc && canDropFolderOnTarget(folderSrc, node.path)) {
+                e.preventDefault();
+                e.stopPropagation();
+                onReparentFolder?.(folderSrc, node.path);
+                return;
+              }
+              if (noteId) {
+                e.preventDefault();
+                e.stopPropagation();
+                onDropNoteToFolder(noteId, node.path);
+              }
+            }}
+            className={`group flex items-center gap-1 rounded-xl pr-1 transition-colors ${
+              isDragOver
+                ? 'bg-blue-100 dark:bg-blue-900/50 ring-1 ring-blue-500'
+                : isActive
+                ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+            }`}
+            style={{ paddingLeft: `${8 + node.depth * 14}px` }}
+          >
+            {hasChildren ? (
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDeleteFolder(node.path);
+                  toggleNodeCollapse(node.path);
                 }}
-                title={`Remove folder ${node.name}`}
-                className="w-7 h-7 flex items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-white/60 dark:hover:bg-slate-900/60 transition-opacity"
+                aria-label={isCollapsed ? `Expand ${node.name}` : `Collapse ${node.name}`}
+                className="w-6 h-8 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
               >
-                <Trash2 className="w-3 h-3" />
+                {isCollapsed ? (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
               </button>
+            ) : (
+              <span className="w-4 shrink-0" />
             )}
 
-            <span className="min-w-[20px] text-right pr-1 text-xs tabular-nums text-slate-400">
-              {node.totalCount}
-            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onSelectFilter({ type: 'folder', folder: node.path });
+                onCloseMobile();
+              }}
+              className="flex-1 min-w-0 min-h-[38px] py-1 flex items-center gap-2 text-left text-sm font-medium"
+            >
+              <Icon className="w-4 h-4 shrink-0 opacity-85" />
+              <span className="truncate">{node.name}</span>
+            </button>
+
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCreatingParent(node.path);
+                  setNewFolderName('');
+                }}
+                title={`Add subfolder in ${node.name}`}
+                className="w-6 h-7 flex items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/60 dark:hover:bg-slate-900/60 transition-opacity"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+              </button>
+
+              {!isInbox && (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRenamingPath(node.path);
+                      setRenameValue(node.path);
+                    }}
+                    title={`Rename / reparent ${node.path}`}
+                    className="w-6 h-7 flex items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/60 dark:hover:bg-slate-900/60 transition-opacity"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteFolder(node.path);
+                    }}
+                    title={`Remove folder ${node.name}`}
+                    className="w-6 h-7 flex items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-white/60 dark:hover:bg-slate-900/60 transition-opacity"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </>
+              )}
+
+              <span className="min-w-[20px] text-right pr-1 text-xs tabular-nums text-slate-400">
+                {node.totalCount}
+              </span>
+            </div>
           </div>
-        </div>
+        )}
 
         {creatingParent === node.path && (
           <form
@@ -296,6 +428,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="text-xs tabular-nums text-slate-400">{activeNotes.length}</span>
         </button>
 
+        <button
+          type="button"
+          onClick={() => {
+            onSelectFilter({ type: 'upcoming' });
+            onCloseMobile();
+          }}
+          className={navItemClass(filter.type === 'upcoming')}
+        >
+          <span className="flex items-center gap-2.5 truncate">
+            <CalendarClock
+              className={`w-4 h-4 shrink-0 ${
+                overdueCount > 0 ? 'text-rose-500 dark:text-rose-400' : ''
+              }`}
+            />
+            <span className="truncate">Today &amp; Upcoming</span>
+          </span>
+          <span
+            className={`text-xs tabular-nums ${
+              overdueCount > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-400'
+            }`}
+          >
+            {upcomingCount}
+          </span>
+        </button>
+
         {/* Folders Header + Sort Control */}
         <div className="pt-3 pb-1 px-2 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -325,6 +482,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
         </div>
+
+        {draggingFolderPath && draggingFolderPath.includes('/') && onReparentFolder && (
+          <div
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes('text/dropkeep-folder-path')) {
+                e.preventDefault();
+                setDragOverPath('__TOP__');
+              }
+            }}
+            onDragLeave={() => setDragOverPath((cur) => (cur === '__TOP__' ? null : cur))}
+            onDrop={(e) => {
+              const folderSrc = e.dataTransfer.getData('text/dropkeep-folder-path');
+              setDragOverPath(null);
+              setDraggingFolderPath(null);
+              if (folderSrc) {
+                e.preventDefault();
+                onReparentFolder(folderSrc, null);
+              }
+            }}
+            className={`mx-1 mb-1 rounded-lg border border-dashed px-2.5 py-1.5 text-[11px] font-medium text-center transition-colors ${
+              dragOverPath === '__TOP__'
+                ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            Drop folder here to move to top level
+          </div>
+        )}
 
         {creatingParent === '__ROOT__' && (
           <form onSubmit={handleAddFolder} className="px-1 pb-2 flex items-center gap-1.5">
@@ -430,8 +615,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </nav>
 
-      {/* Bottom Multi-App Importer & Semantic Index Backfill */}
+      {/* Bottom Workspace AI Clean, Importer & Semantic Index Backfill */}
       <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAutoClean();
+            onCloseMobile();
+          }}
+          className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-blue-200 dark:border-blue-900/80 bg-blue-50/70 dark:bg-blue-950/35 hover:bg-blue-100/70 dark:hover:bg-blue-950/60 text-xs font-semibold text-blue-700 dark:text-blue-300 flex items-center justify-center gap-2 transition-colors"
+        >
+          <Wand2 className="w-4 h-4 shrink-0" />
+          <span className="truncate">Auto-Clean All Notes</span>
+        </button>
+
         <button
           type="button"
           disabled={importingNotes}
@@ -440,7 +637,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <Upload className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
           <span className="truncate">
-            {importingNotes ? 'Importing Notes...' : 'Import Notes (Keep, MD, ENEX)'}
+            {importingNotes ? 'Importing Notes...' : 'Import Notes (Keep, Apple, Bear, MD)'}
           </span>
         </button>
 
@@ -468,7 +665,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <>
       <aside
-        className={`hidden lg:block shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 transition-[width] duration-200 overflow-hidden ${
+        className={`no-print hidden lg:block shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 transition-[width] duration-200 overflow-hidden ${
           collapsedDesktop ? 'w-0 border-r-0' : 'w-68'
         }`}
       >
@@ -477,7 +674,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {openMobile && (
         <div
-          className="fixed inset-0 z-50 lg:hidden bg-black/50 backdrop-blur-xs"
+          className="no-print fixed inset-0 z-50 lg:hidden bg-black/50 backdrop-blur-xs"
           onClick={onCloseMobile}
         >
           <aside

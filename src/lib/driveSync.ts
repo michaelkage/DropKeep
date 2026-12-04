@@ -1,23 +1,47 @@
-import type { Attachment, FolderItem, Note } from '../types/note';
+import type {
+  Attachment,
+  FolderItem,
+  Note,
+  NoteVersion,
+  SyncConflictRecord,
+  SyncOutboxItem,
+} from '../types/note';
+import { encryptVaultBlob, isEncryptedVaultBytes } from './cryptoVault';
+import { computeTextHash } from './heuristics';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const SYNC_FOLDER_NAME = 'DropKeep Sync';
 const WORKSPACE_FILE_NAME = 'dropkeep-workspace.json';
+const EMBEDDINGS_FILE_NAME = 'dropkeep-embeddings.json';
+const PURGE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 export interface WorkspaceSnapshot {
   version: 1;
   exportedAt: number;
   notes: Note[];
   folders: FolderItem[];
+  purgedNoteIds?: Record<string, number>;
+}
+
+export interface EmbeddingsSnapshot {
+  version: 1;
+  updatedAt: number;
+  vectors: Record<string, { hash?: string; embedding: number[] }>;
 }
 
 export interface SyncResult {
   mergedNotes: Note[];
   mergedFolders: FolderItem[];
+  mergedPurgedIds: Record<string, number>;
+  conflicts: SyncConflictRecord[];
+  newOutboxItems: SyncOutboxItem[];
+  snapshotHash: string;
+  skippedUpload: boolean;
   syncedAt: number;
   uploadedFiles: number;
   downloadedFiles: number;
+  deletedOrphans: number;
 }
 
 async function driveFetch(
@@ -66,33 +90,49 @@ async function ensureSyncFolder(token: string): Promise<string> {
   return created.id;
 }
 
-async function findWorkspaceFileId(token: string, folderId: string): Promise<string | null> {
-  const q = encodeURIComponent(
-    `name='${WORKSPACE_FILE_NAME}' and '${folderId}' in parents and trashed=false`
-  );
-  const res = await driveFetch(`${DRIVE_API}/files?q=${q}&fields=files(id,modifiedTime)`, token);
-  if (!res.ok) {
-    throw new Error(`Drive workspace lookup failed (${res.status}).`);
-  }
-  const data = (await res.json()) as { files?: Array<{ id: string }> };
-  return data.files?.[0]?.id ?? null;
+interface DriveFileMeta {
+  id: string;
+  modifiedTime?: string;
+  headRevisionId?: string;
 }
 
-async function downloadWorkspaceFile(token: string, fileId: string): Promise<WorkspaceSnapshot | null> {
+async function findFileInSyncFolder(
+  token: string,
+  folderId: string,
+  fileName: string
+): Promise<DriveFileMeta | null> {
+  const q = encodeURIComponent(
+    `name='${fileName}' and '${folderId}' in parents and trashed=false`
+  );
+  const res = await driveFetch(
+    `${DRIVE_API}/files?q=${q}&fields=files(id,modifiedTime,headRevisionId)`,
+    token
+  );
+  if (!res.ok) {
+    throw new Error(`Drive file lookup failed (${res.status}).`);
+  }
+  const data = (await res.json()) as { files?: DriveFileMeta[] };
+  return data.files?.[0] ?? null;
+}
+
+async function getFileMeta(token: string, fileId: string): Promise<DriveFileMeta | null> {
+  const res = await driveFetch(
+    `${DRIVE_API}/files/${fileId}?fields=id,modifiedTime,headRevisionId`,
+    token
+  );
+  if (!res.ok) return null;
+  return (await res.json()) as DriveFileMeta;
+}
+
+async function downloadJsonFile<T>(token: string, fileId: string): Promise<T | null> {
   const res = await driveFetch(`${DRIVE_API}/files/${fileId}?alt=media`, token);
   if (!res.ok) {
     if (res.status === 404) return null;
-    throw new Error(`Failed to download workspace (${res.status}).`);
+    throw new Error(`Failed to download Drive file (${res.status}).`);
   }
   const text = await res.text();
   if (!text.trim()) return null;
-  const parsed = JSON.parse(text) as Partial<WorkspaceSnapshot>;
-  return {
-    version: 1,
-    exportedAt: parsed.exportedAt || Date.now(),
-    notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-    folders: Array.isArray(parsed.folders) ? parsed.folders : [],
-  };
+  return JSON.parse(text) as T;
 }
 
 async function uploadMultipartFile(
@@ -130,6 +170,16 @@ async function uploadMultipartFile(
   return data.id;
 }
 
+export async function deleteDriveFile(token: string, driveFileId: string): Promise<boolean> {
+  const res = await driveFetch(`${DRIVE_API}/files/${driveFileId}`, token, {
+    method: 'DELETE',
+  });
+  if (res.status === 404 || res.status === 204 || res.ok) {
+    return true;
+  }
+  throw new Error(`Failed to delete orphaned Drive file (${res.status}).`);
+}
+
 export async function downloadDriveAttachment(token: string, driveFileId: string): Promise<Blob> {
   const res = await driveFetch(`${DRIVE_API}/files/${driveFileId}?alt=media`, token);
   if (!res.ok) {
@@ -138,9 +188,24 @@ export async function downloadDriveAttachment(token: string, driveFileId: string
   return await res.blob();
 }
 
-function mergeNoteVersions(a: Note, b: Note): Note['history'] {
+export function mergePurgedIds(
+  localPurged: Record<string, number>,
+  remotePurged: Record<string, number> = {},
+  now = Date.now()
+): Record<string, number> {
+  const merged: Record<string, number> = {};
+  const cutoff = now - PURGE_RETENTION_MS;
+  for (const [id, ts] of [...Object.entries(localPurged), ...Object.entries(remotePurged)]) {
+    if (typeof ts === 'number' && ts >= cutoff) {
+      merged[id] = Math.max(merged[id] || 0, ts);
+    }
+  }
+  return merged;
+}
+
+function mergeNoteVersions(a: Note, b: Note, extraVersions: NoteVersion[] = []): Note['history'] {
   const map = new Map<string, Note['history'][number]>();
-  for (const h of [...(a.history || []), ...(b.history || [])]) {
+  for (const h of [...extraVersions, ...(a.history || []), ...(b.history || [])]) {
     map.set(h.id, h);
   }
   return Array.from(map.values())
@@ -160,34 +225,196 @@ function mergeAttachments(a: Attachment[], b: Attachment[]): Attachment[] {
         ...att,
         driveFileId: att.driveFileId || existing.driveFileId,
         localBlobKey: att.localBlobKey || existing.localBlobKey,
+        extractedText: att.extractedText || existing.extractedText,
+        caption: att.caption || existing.caption,
+        isEncrypted: Boolean(att.isEncrypted || existing.isEncrypted),
       });
     }
   }
   return Array.from(map.values());
 }
 
-export function mergeNotesLWW(localNotes: Note[], remoteNotes: Note[]): Note[] {
+export function mergeNotesLWW(
+  localNotes: Note[],
+  remoteNotes: Note[],
+  purgedIds: Record<string, number> = {},
+  lastSyncedAt = 0
+): { notes: Note[]; conflicts: SyncConflictRecord[] } {
   const map = new Map<string, Note>();
+  const conflicts: SyncConflictRecord[] = [];
+
   for (const r of remoteNotes) {
+    const purgedAt = purgedIds[r.id];
+    if (purgedAt && purgedAt >= r.updatedAt) continue;
     map.set(r.id, r);
   }
+
   for (const l of localNotes) {
+    const purgedAt = purgedIds[l.id];
+    if (purgedAt && purgedAt >= l.updatedAt) continue;
+
     const r = map.get(l.id);
     if (!r) {
       map.set(l.id, l);
       continue;
     }
-    const winner = l.updatedAt >= r.updatedAt ? l : r;
-    const loser = winner === l ? r : l;
+
+    const winnerSide: 'local' | 'remote' = l.updatedAt >= r.updatedAt ? 'local' : 'remote';
+    const winner = winnerSide === 'local' ? l : r;
+    const loser = winnerSide === 'local' ? r : l;
+    const extraVersions: NoteVersion[] = [];
+
+    // Detect concurrent independent edits on both devices since last sync
+    const bothEditedIndependently =
+      lastSyncedAt > 0 &&
+      l.updatedAt > lastSyncedAt &&
+      r.updatedAt > lastSyncedAt &&
+      !l.deletedAt &&
+      !r.deletedAt &&
+      (l.content !== r.content || l.title !== r.title);
+
+    if (bothEditedIndependently) {
+      const conflictId = `conflict-${l.id}-${winner.updatedAt}-${loser.updatedAt}`;
+      extraVersions.push({
+        id: `ver-conflict-${loser.updatedAt}-${Math.random().toString(36).slice(2, 6)}`,
+        title: loser.title,
+        content: loser.content,
+        timestamp: loser.updatedAt,
+        reason: 'merge',
+      });
+      conflicts.push({
+        id: conflictId,
+        noteId: l.id,
+        noteTitle: winner.title || loser.title || 'Untitled Note',
+        winnerSide,
+        winnerUpdatedAt: winner.updatedAt,
+        winnerContent: winner.content,
+        winnerFolder: winner.folder,
+        winnerTags: winner.tags,
+        loserUpdatedAt: loser.updatedAt,
+        loserTitle: loser.title,
+        loserContent: loser.content,
+        loserFolder: loser.folder,
+        loserTags: loser.tags,
+        loserContentPreview: (loser.content || '').slice(0, 180),
+        detectedAt: Date.now(),
+      });
+    }
+
     map.set(l.id, {
       ...winner,
-      history: mergeNoteVersions(winner, loser),
+      history: mergeNoteVersions(winner, loser, extraVersions),
       attachments: mergeAttachments(winner.attachments, loser.attachments),
       embedding: winner.embedding || loser.embedding,
       embeddingTextHash: winner.embedding ? winner.embeddingTextHash : loser.embeddingTextHash,
     });
   }
-  return Array.from(map.values()).sort((x, y) => y.updatedAt - x.updatedAt);
+
+  return {
+    notes: Array.from(map.values()).sort((x, y) => y.updatedAt - x.updatedAt),
+    conflicts,
+  };
+}
+
+export function resolveSyncConflict(params: {
+  notes: Note[];
+  conflict: SyncConflictRecord;
+  strategy: 'local' | 'remote' | 'fork';
+  now?: number;
+}): { notes: Note[]; forkedNoteId?: string } {
+  const now = params.now ?? Date.now();
+  const { conflict, strategy } = params;
+  const target = params.notes.find((n) => n.id === conflict.noteId);
+  if (!target) {
+    return { notes: params.notes };
+  }
+
+  const winnerIsLocal = conflict.winnerSide !== 'remote';
+  const localTitle = winnerIsLocal
+    ? target.title
+    : conflict.loserTitle ?? target.title;
+  const localContent = winnerIsLocal
+    ? target.content
+    : conflict.loserContent ?? target.content;
+  const localFolder = winnerIsLocal
+    ? target.folder
+    : conflict.loserFolder || target.folder;
+  const localTags = winnerIsLocal
+    ? target.tags
+    : conflict.loserTags || target.tags;
+
+  const remoteTitle = winnerIsLocal
+    ? conflict.loserTitle ?? target.title
+    : target.title;
+  const remoteContent = winnerIsLocal
+    ? conflict.loserContent ?? target.content
+    : target.content;
+  const remoteFolder = winnerIsLocal
+    ? conflict.loserFolder || target.folder
+    : target.folder;
+  const remoteTags = winnerIsLocal
+    ? conflict.loserTags || target.tags
+    : target.tags;
+
+  if (strategy === 'fork') {
+    const forkedId = `note-fork-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const forkedNote: Note = {
+      ...target,
+      id: forkedId,
+      title: `${conflict.loserTitle || target.title || 'Untitled Note'} (Conflict Copy)`,
+      content: conflict.loserContent ?? conflict.loserContentPreview ?? '',
+      folder: conflict.loserFolder || target.folder || 'Inbox',
+      tags: conflict.loserTags || target.tags || [],
+      isPinned: false,
+      attachments: [],
+      history: [],
+      embedding: undefined,
+      embeddingTextHash: undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return {
+      notes: [forkedNote, ...params.notes],
+      forkedNoteId: forkedId,
+    };
+  }
+
+  const chosenTitle = strategy === 'local' ? localTitle : remoteTitle;
+  const chosenContent = strategy === 'local' ? localContent : remoteContent;
+  const chosenFolder = strategy === 'local' ? localFolder : remoteFolder;
+  const chosenTags = strategy === 'local' ? localTags : remoteTags;
+
+  if (
+    chosenTitle === target.title &&
+    chosenContent === target.content &&
+    chosenFolder === target.folder
+  ) {
+    return { notes: params.notes };
+  }
+
+  const snapshot: NoteVersion = {
+    id: `ver-resolve-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    title: target.title,
+    content: target.content,
+    timestamp: now,
+    reason: 'merge',
+  };
+
+  return {
+    notes: params.notes.map((n) =>
+      n.id === target.id
+        ? {
+            ...n,
+            title: chosenTitle,
+            content: chosenContent,
+            folder: chosenFolder,
+            tags: chosenTags,
+            history: [snapshot, ...(n.history || [])].slice(0, 40),
+            updatedAt: now,
+          }
+        : n
+    ),
+  };
 }
 
 export function mergeFoldersLWW(localFolders: FolderItem[], remoteFolders: FolderItem[]): FolderItem[] {
@@ -204,29 +431,228 @@ export function mergeFoldersLWW(localFolders: FolderItem[], remoteFolders: Folde
   return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
 }
 
+export async function flushOutboxItems(params: {
+  token: string;
+  outbox: SyncOutboxItem[];
+  notes?: Note[];
+  getLocalBlob?: (key: string) => Promise<Blob | undefined>;
+  vaultPassphrase?: string | null;
+  vaultSalt?: string;
+}): Promise<{
+  remaining: SyncOutboxItem[];
+  deletedCount: number;
+  uploadedAttachments: Array<{ noteId: string; attachmentId: string; driveFileId: string }>;
+}> {
+  const remaining: SyncOutboxItem[] = [];
+  let deletedCount = 0;
+  const uploadedAttachments: Array<{ noteId: string; attachmentId: string; driveFileId: string }> =
+    [];
+
+  let syncFolderId: string | null = null;
+
+  for (const item of params.outbox) {
+    if (item.type === 'delete-drive-file' && item.driveFileId) {
+      try {
+        await deleteDriveFile(params.token, item.driveFileId);
+        deletedCount += 1;
+      } catch (err) {
+        const nextAttempts = item.attempts + 1;
+        const delayMs = Math.min(30 * 60_000, 1000 * Math.pow(2, nextAttempts));
+        remaining.push({
+          ...item,
+          attempts: nextAttempts,
+          nextRetryAt: Date.now() + delayMs,
+          lastError: err instanceof Error ? err.message : 'Drive file cleanup failed',
+        });
+      }
+      continue;
+    }
+
+    if (
+      item.type === 'upload-attachment' &&
+      item.noteId &&
+      item.attachmentId &&
+      item.blobKey &&
+      params.getLocalBlob
+    ) {
+      try {
+        const rawBlob = await params.getLocalBlob(item.blobKey);
+        if (!rawBlob) continue; // Local blob was already removed
+        if (!syncFolderId) syncFolderId = await ensureSyncFolder(params.token);
+
+        const targetNote = params.notes?.find((n) => n.id === item.noteId);
+        let uploadBlob = rawBlob;
+        if (targetNote?.isEncrypted && params.vaultPassphrase) {
+          const rawBytes = new Uint8Array(await rawBlob.arrayBuffer());
+          if (!isEncryptedVaultBytes(rawBytes)) {
+            uploadBlob = await encryptVaultBlob(rawBlob, params.vaultPassphrase, params.vaultSalt);
+          }
+        }
+
+        const driveFileId = await uploadMultipartFile(
+          params.token,
+          {
+            name: `${item.noteId}_${item.attachmentId}_${item.fileName || 'attachment'}`,
+            parents: [syncFolderId],
+          },
+          uploadBlob
+        );
+        uploadedAttachments.push({
+          noteId: item.noteId,
+          attachmentId: item.attachmentId,
+          driveFileId,
+        });
+      } catch (err) {
+        const nextAttempts = item.attempts + 1;
+        const delayMs = Math.min(30 * 60_000, 1000 * Math.pow(2, nextAttempts));
+        remaining.push({
+          ...item,
+          attempts: nextAttempts,
+          nextRetryAt: Date.now() + delayMs,
+          lastError: err instanceof Error ? err.message : 'Attachment upload failed',
+        });
+      }
+    }
+  }
+
+  return { remaining, deletedCount, uploadedAttachments };
+}
+
+export async function flushOutboxDeletes(params: {
+  token: string;
+  outbox: SyncOutboxItem[];
+}): Promise<{ remaining: SyncOutboxItem[]; deletedCount: number }> {
+  const res = await flushOutboxItems(params);
+  return { remaining: res.remaining, deletedCount: res.deletedCount };
+}
+
+async function computeWorkspaceDeterministicHash(params: {
+  notes: Note[];
+  folders: FolderItem[];
+  purgedNoteIds: Record<string, number>;
+}): Promise<string> {
+  const strippedNotes = [...params.notes]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((n) => {
+      const { embedding: _emb, ...rest } = n;
+      return rest;
+    });
+  const sortedFolders = [...params.folders].sort((a, b) => a.id.localeCompare(b.id));
+  const sortedPurged = Object.entries(params.purgedNoteIds).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+  return computeTextHash(
+    JSON.stringify({
+      notes: strippedNotes,
+      folders: sortedFolders,
+      purgedNoteIds: sortedPurged,
+    })
+  );
+}
+
 export async function syncWorkspaceWithDrive(params: {
   token: string;
   localNotes: Note[];
   localFolders: FolderItem[];
+  localPurgedIds?: Record<string, number>;
+  lastSyncedAt?: number;
+  lastSyncedSnapshotHash?: string;
+  vaultPassphrase?: string | null;
+  vaultSalt?: string;
   getLocalBlob: (key: string) => Promise<Blob | undefined>;
   saveLocalBlob: (key: string, blob: Blob) => Promise<void>;
 }): Promise<SyncResult> {
-  const { token, localNotes, localFolders, getLocalBlob, saveLocalBlob } = params;
+  const {
+    token,
+    localNotes,
+    localFolders,
+    localPurgedIds = {},
+    lastSyncedAt = 0,
+    lastSyncedSnapshotHash,
+    vaultPassphrase,
+    vaultSalt,
+    getLocalBlob,
+    saveLocalBlob,
+  } = params;
+
   const folderId = await ensureSyncFolder(token);
-  const workspaceFileId = await findWorkspaceFileId(token, folderId);
+  const workspaceMeta = await findFileInSyncFolder(token, folderId, WORKSPACE_FILE_NAME);
+  const embeddingsMeta = await findFileInSyncFolder(token, folderId, EMBEDDINGS_FILE_NAME);
 
   let remoteSnapshot: WorkspaceSnapshot | null = null;
-  if (workspaceFileId) {
-    remoteSnapshot = await downloadWorkspaceFile(token, workspaceFileId);
+  if (workspaceMeta?.id) {
+    const raw = await downloadJsonFile<Partial<WorkspaceSnapshot>>(token, workspaceMeta.id);
+    if (raw) {
+      remoteSnapshot = {
+        version: 1,
+        exportedAt: raw.exportedAt || Date.now(),
+        notes: Array.isArray(raw.notes) ? raw.notes : [],
+        folders: Array.isArray(raw.folders) ? raw.folders : [],
+        purgedNoteIds: raw.purgedNoteIds || {},
+      };
+    }
   }
 
-  let mergedNotes = mergeNotesLWW(localNotes, remoteSnapshot?.notes || []);
+  let remoteEmbeddings: EmbeddingsSnapshot | null = null;
+  if (embeddingsMeta?.id) {
+    remoteEmbeddings = await downloadJsonFile<EmbeddingsSnapshot>(token, embeddingsMeta.id);
+  }
+
+  const mergedPurgedIds = mergePurgedIds(localPurgedIds, remoteSnapshot?.purgedNoteIds || {});
+  const { notes: lwwNotes, conflicts } = mergeNotesLWW(
+    localNotes,
+    remoteSnapshot?.notes || [],
+    mergedPurgedIds,
+    lastSyncedAt
+  );
   const mergedFolders = mergeFoldersLWW(localFolders, remoteSnapshot?.folders || []);
+
+  // Rehydrate embeddings from companion dropkeep-embeddings.json
+  const remoteVectors = remoteEmbeddings?.vectors || {};
+  let mergedNotes = lwwNotes.map((n) => {
+    if (n.embedding && n.embedding.length > 0) return n;
+    const remoteVec = remoteVectors[n.id];
+    if (remoteVec && Array.isArray(remoteVec.embedding) && remoteVec.embedding.length > 0) {
+      return {
+        ...n,
+        embedding: remoteVec.embedding,
+        embeddingTextHash: remoteVec.hash || n.embeddingTextHash,
+      };
+    }
+    return n;
+  });
+
+  // Track driveFileIds present on purged notes so orphaned Drive files are removed
+  let deletedOrphans = 0;
+  const activeDriveIds = new Set<string>();
+  mergedNotes.forEach((n) => {
+    if (!n.deletedAt) {
+      (n.attachments || []).forEach((a) => {
+        if (a.driveFileId) activeDriveIds.add(a.driveFileId);
+      });
+    }
+  });
+  for (const rNote of remoteSnapshot?.notes || []) {
+    const purgedAt = mergedPurgedIds[rNote.id];
+    if (purgedAt && purgedAt >= rNote.updatedAt) {
+      for (const att of rNote.attachments || []) {
+        if (att.driveFileId && !activeDriveIds.has(att.driveFileId)) {
+          try {
+            await deleteDriveFile(token, att.driveFileId);
+            deletedOrphans += 1;
+          } catch {
+            // Non-fatal orphan cleanup failure
+          }
+        }
+      }
+    }
+  }
 
   let uploadedFiles = 0;
   let downloadedFiles = 0;
+  const newOutboxItems: SyncOutboxItem[] = [];
 
-  // Sync attachments (upload missing driveFileId, download missing localBlobKey)
+  // Sync attachments (with zero-knowledge AES-GCM encryption for Vault notes)
   mergedNotes = await Promise.all(
     mergedNotes.map(async (note) => {
       if (note.deletedAt) return note;
@@ -234,19 +660,50 @@ export async function syncWorkspaceWithDrive(params: {
       const updatedAttachments = await Promise.all(
         (note.attachments || []).map(async (att) => {
           if (!att.driveFileId && att.localBlobKey) {
-            const blob = await getLocalBlob(att.localBlobKey);
-            if (blob) {
-              const driveFileId = await uploadMultipartFile(
-                token,
-                {
-                  name: `${note.id}_${att.id}_${att.name}`,
-                  parents: [folderId],
-                },
-                blob
-              );
-              uploadedFiles += 1;
-              changed = true;
-              return { ...att, driveFileId };
+            const rawBlob = await getLocalBlob(att.localBlobKey);
+            if (rawBlob) {
+              try {
+                let uploadBlob = rawBlob;
+                let markedEncrypted = Boolean(att.isEncrypted || note.isEncrypted);
+                if (note.isEncrypted) {
+                  const bytes = new Uint8Array(await rawBlob.arrayBuffer());
+                  if (!isEncryptedVaultBytes(bytes)) {
+                    if (!vaultPassphrase) {
+                      // Do not upload plaintext Vault attachment when Vault is locked
+                      return att;
+                    }
+                    uploadBlob = await encryptVaultBlob(rawBlob, vaultPassphrase, vaultSalt);
+                    await saveLocalBlob(att.localBlobKey, uploadBlob);
+                  }
+                  markedEncrypted = true;
+                }
+
+                const driveFileId = await uploadMultipartFile(
+                  token,
+                  {
+                    name: `${note.id}_${att.id}_${att.name}`,
+                    parents: [folderId],
+                  },
+                  uploadBlob
+                );
+                uploadedFiles += 1;
+                changed = true;
+                return { ...att, driveFileId, isEncrypted: markedEncrypted };
+              } catch (err) {
+                const now = Date.now();
+                newOutboxItems.push({
+                  id: `outbox-up-${att.id}-${now}`,
+                  type: 'upload-attachment',
+                  noteId: note.id,
+                  attachmentId: att.id,
+                  blobKey: att.localBlobKey,
+                  fileName: att.name,
+                  attempts: 1,
+                  nextRetryAt: now + 5000,
+                  lastError: err instanceof Error ? err.message : 'Upload failed',
+                  createdAt: now,
+                });
+              }
             }
           } else if (att.driveFileId) {
             const localKey = att.localBlobKey || `att-${att.id}`;
@@ -255,9 +712,15 @@ export async function syncWorkspaceWithDrive(params: {
               try {
                 const downloaded = await downloadDriveAttachment(token, att.driveFileId);
                 await saveLocalBlob(localKey, downloaded);
+                const headBytes = new Uint8Array(await downloaded.slice(0, 32).arrayBuffer());
+                const detectedEncrypted = isEncryptedVaultBytes(headBytes);
                 downloadedFiles += 1;
                 changed = true;
-                return { ...att, localBlobKey: localKey };
+                return {
+                  ...att,
+                  localBlobKey: localKey,
+                  isEncrypted: Boolean(att.isEncrypted || detectedEncrypted),
+                };
               } catch (err) {
                 console.warn('Could not download remote attachment:', att.name, err);
               }
@@ -270,41 +733,127 @@ export async function syncWorkspaceWithDrive(params: {
     })
   );
 
-  // Strip transient object URLs and large embeddings from remote JSON payload? Keep lightweight metadata + embeddings if small, or omit embeddings if workspace gets huge.
-  // Actually keeping 768-float embeddings in JSON makes cross-device semantic search instant; for reasonable note counts it's tiny (~3KB/note).
-  const snapshotToUpload: WorkspaceSnapshot = {
-    version: 1,
-    exportedAt: Date.now(),
-    notes: mergedNotes.map((n) => ({
-      ...n,
-      attachments: (n.attachments || []).map((a) => ({
-        id: a.id,
-        name: a.name,
-        mimeType: a.mimeType,
-        size: a.size,
-        localBlobKey: a.localBlobKey,
-        driveFileId: a.driveFileId,
-        createdAt: a.createdAt,
-      })),
-    })),
-    folders: mergedFolders,
-  };
+  // Optimistic revision check before committing remote workspace JSON
+  if (workspaceMeta?.id && workspaceMeta.headRevisionId) {
+    const latestMeta = await getFileMeta(token, workspaceMeta.id);
+    if (latestMeta?.headRevisionId && latestMeta.headRevisionId !== workspaceMeta.headRevisionId) {
+      const concurrentSnapshot = await downloadJsonFile<Partial<WorkspaceSnapshot>>(
+        token,
+        workspaceMeta.id
+      );
+      if (concurrentSnapshot?.notes) {
+        const remerged = mergeNotesLWW(
+          mergedNotes,
+          concurrentSnapshot.notes,
+          mergedPurgedIds,
+          lastSyncedAt
+        );
+        mergedNotes = remerged.notes;
+        conflicts.push(...remerged.conflicts);
+      }
+    }
+  }
 
-  const jsonBlob = new Blob([JSON.stringify(snapshotToUpload)], { type: 'application/json' });
-  await uploadMultipartFile(
-    token,
-    workspaceFileId
-      ? { name: WORKSPACE_FILE_NAME }
-      : { name: WORKSPACE_FILE_NAME, parents: [folderId] },
-    jsonBlob,
-    workspaceFileId
-  );
+  const now = Date.now();
+  const nextSnapshotHash = await computeWorkspaceDeterministicHash({
+    notes: mergedNotes,
+    folders: mergedFolders,
+    purgedNoteIds: mergedPurgedIds,
+  });
+
+  const remoteSnapshotHash = remoteSnapshot
+    ? await computeWorkspaceDeterministicHash({
+        notes: remoteSnapshot.notes,
+        folders: remoteSnapshot.folders,
+        purgedNoteIds: remoteSnapshot.purgedNoteIds || {},
+      })
+    : '';
+
+  const shouldUploadWorkspace =
+    !workspaceMeta?.id ||
+    nextSnapshotHash !== remoteSnapshotHash ||
+    (lastSyncedSnapshotHash !== undefined && nextSnapshotHash !== lastSyncedSnapshotHash) ||
+    uploadedFiles > 0;
+
+  let skippedUpload = false;
+
+  if (shouldUploadWorkspace) {
+    // Strip embeddings out of dropkeep-workspace.json for lightweight JSON sync
+    const snapshotToUpload: WorkspaceSnapshot = {
+      version: 1,
+      exportedAt: now,
+      purgedNoteIds: mergedPurgedIds,
+      notes: mergedNotes.map((n) => {
+        const { embedding: _omitEmbedding, ...rest } = n;
+        return {
+          ...rest,
+          attachments: (n.attachments || []).map((a) => ({
+            id: a.id,
+            name: a.name,
+            mimeType: a.mimeType,
+            size: a.size,
+            localBlobKey: a.localBlobKey,
+            driveFileId: a.driveFileId,
+            extractedText: a.extractedText,
+            caption: a.caption,
+            isEncrypted: a.isEncrypted,
+            createdAt: a.createdAt,
+          })),
+        };
+      }),
+      folders: mergedFolders,
+    };
+
+    const jsonBlob = new Blob([JSON.stringify(snapshotToUpload)], { type: 'application/json' });
+    await uploadMultipartFile(
+      token,
+      workspaceMeta?.id
+        ? { name: WORKSPACE_FILE_NAME }
+        : { name: WORKSPACE_FILE_NAME, parents: [folderId] },
+      jsonBlob,
+      workspaceMeta?.id
+    );
+  } else {
+    skippedUpload = true;
+  }
+
+  // Sync companion embeddings file when vectors exist and workspace uploaded or missing remote embeddings
+  const vectorEntries: EmbeddingsSnapshot['vectors'] = {};
+  let hasAnyVector = false;
+  for (const n of mergedNotes) {
+    if (!n.deletedAt && !n.isEncrypted && n.embedding && n.embedding.length > 0) {
+      vectorEntries[n.id] = { hash: n.embeddingTextHash, embedding: n.embedding };
+      hasAnyVector = true;
+    }
+  }
+  if (hasAnyVector && (!skippedUpload || !embeddingsMeta?.id)) {
+    const embedSnapshot: EmbeddingsSnapshot = {
+      version: 1,
+      updatedAt: now,
+      vectors: vectorEntries,
+    };
+    const embedBlob = new Blob([JSON.stringify(embedSnapshot)], { type: 'application/json' });
+    await uploadMultipartFile(
+      token,
+      embeddingsMeta?.id
+        ? { name: EMBEDDINGS_FILE_NAME }
+        : { name: EMBEDDINGS_FILE_NAME, parents: [folderId] },
+      embedBlob,
+      embeddingsMeta?.id
+    );
+  }
 
   return {
     mergedNotes,
     mergedFolders,
-    syncedAt: Date.now(),
+    mergedPurgedIds,
+    conflicts,
+    newOutboxItems,
+    snapshotHash: nextSnapshotHash,
+    skippedUpload,
+    syncedAt: now,
     uploadedFiles,
     downloadedFiles,
+    deletedOrphans,
   };
 }

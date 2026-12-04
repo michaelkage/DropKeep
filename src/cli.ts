@@ -6,6 +6,7 @@ import path from 'path';
 import JSZip from 'jszip';
 import { GoogleGenAI, Type } from '@google/genai';
 import type {
+  Attachment,
   FolderItem,
   FormatNoteResult,
   Note,
@@ -18,9 +19,30 @@ import {
   ensureFolderHierarchy,
   isFolderOrDescendant,
   normalizeFolderPath,
+  renameFolderHierarchy,
   type FolderTreeNode,
 } from './lib/folders';
-import { extractUrls, looksLikeSacredContent } from './lib/heuristics';
+import { extractDueDateFromText, extractUrls, looksLikeSacredContent } from './lib/heuristics';
+import { parseKeepJsonNote } from './lib/parsers/keepParser';
+import { parseMarkdownNote } from './lib/parsers/markdownParser';
+import { parseCsvNotes } from './lib/parsers/csvParser';
+import { parseEnexXml } from './lib/parsers/enexParser';
+import { parseAppleNotesHtml } from './lib/parsers/appleNotesParser';
+import { parseBearArchiveZip, parseBearMarkdownNote } from './lib/parsers/bearParser';
+import { exportWorkspaceZipArchive } from './lib/workspaceExporter';
+import { searchNotesHybrid } from './lib/searchEngine';
+import { mergeFoldersLWW, mergeNotesLWW, mergePurgedIds } from './lib/driveSync';
+import {
+  filterEligibleNotesForClean,
+  normalizeClarificationQuestions,
+  normalizeSuggestedAdditions,
+} from './lib/aiCleanHelpers';
+import {
+  PRIMARY_EMBEDDING_MODEL,
+  getTextModelChain,
+  parseGeminiError,
+  withModelRetryAndFallback,
+} from './lib/geminiResilience';
 
 interface WorkspaceFile {
   app: 'DropKeep';
@@ -28,9 +50,18 @@ interface WorkspaceFile {
   exportedAt: string;
   folders: FolderItem[];
   notes: Note[];
+  purgedNoteIds?: Record<string, number>;
 }
 
-type CliImportFormat = 'auto' | 'keep' | 'markdown' | 'evernote' | 'notion' | 'dropkeep';
+type CliImportFormat =
+  | 'auto'
+  | 'keep'
+  | 'markdown'
+  | 'evernote'
+  | 'notion'
+  | 'apple'
+  | 'bear'
+  | 'dropkeep';
 
 const DEFAULT_CLI_FOLDERS: FolderItem[] = [
   { id: 'folder-inbox', name: 'Inbox', createdAt: 1700000000000, updatedAt: 1700000000000 },
@@ -54,6 +85,13 @@ function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input.trim(), 'utf8').digest('hex').slice(0, 32);
 }
 
+function l2Normalize(vec: number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
+  const norm = Math.sqrt(sumSq);
+  return norm === 0 ? vec : vec.map((v) => v / norm);
+}
+
 function cloneDefaultFolders(): FolderItem[] {
   return DEFAULT_CLI_FOLDERS.map((f) => ({ ...f }));
 }
@@ -66,6 +104,7 @@ function loadWorkspace(wsPath: string): WorkspaceFile {
       exportedAt: new Date().toISOString(),
       folders: cloneDefaultFolders(),
       notes: [],
+      purgedNoteIds: {},
     };
   }
   const raw = fs.readFileSync(wsPath, 'utf8');
@@ -79,6 +118,7 @@ function loadWorkspace(wsPath: string): WorkspaceFile {
         ? parsed.folders
         : cloneDefaultFolders(),
     notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+    purgedNoteIds: parsed.purgedNoteIds && typeof parsed.purgedNoteIds === 'object' ? parsed.purgedNoteIds : {},
   };
 }
 
@@ -93,6 +133,7 @@ function saveWorkspace(wsPath: string, ws: WorkspaceFile): void {
     exportedAt: new Date().toISOString(),
     folders: ws.folders,
     notes: ws.notes,
+    purgedNoteIds: ws.purgedNoteIds || {},
   };
   fs.writeFileSync(wsPath, JSON.stringify(payload, null, 2), 'utf8');
 }
@@ -135,9 +176,12 @@ function parseArgs(argv: string[]): ParsedArgs {
     'archived',
     'trashed',
     'locked',
+    'upcoming',
+    'clear-due',
     'permanent',
     'apply',
     'auto-sort',
+    'semantic',
     'help',
     'h',
   ]);
@@ -181,16 +225,72 @@ function getBoolFlag(flags: Map<string, string | boolean>, key: string): boolean
   return flags.get(key) === true;
 }
 
+function parseDueInput(raw: string): number | null {
+  const clean = raw.trim();
+  if (!clean || clean.toLowerCase() === 'none' || clean.toLowerCase() === 'clear') {
+    return null;
+  }
+  const nl = extractDueDateFromText(clean);
+  if (nl) return nl.dueAt;
+  const parsed = Date.parse(clean);
+  if (Number.isFinite(parsed)) return parsed;
+  throw new CliError(
+    `Invalid --due date/time "${raw}". Use ISO date (2026-12-10 09:00) or natural phrase ("tomorrow 9am", "in 2 hours").`,
+    'INVALID_DUE'
+  );
+}
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new CliError(
-      'GEMINI_API_KEY environment variable is required for AI commands (format, classify, organize, --auto-sort).',
+      'GEMINI_API_KEY environment variable is required for AI commands (format, classify, organize, embed, search --semantic, --auto-sort).',
       'MISSING_GEMINI_API_KEY',
       2
     );
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function wrapCliGeminiError(err: unknown): never {
+  const parsed = parseGeminiError(err);
+  throw new CliError(
+    parsed.userMessage,
+    parsed.grpcStatus || 'AI_ERROR',
+    parsed.retryable ? 4 : 1
+  );
+}
+
+async function aiEmbedText(text: string): Promise<number[]> {
+  const ai = getAiClient();
+  try {
+    const { result: res } = await withModelRetryAndFallback({
+      models: [PRIMARY_EMBEDDING_MODEL],
+      maxAttemptsPerModel: 4,
+      baseDelayMs: 650,
+      invoke: (model) =>
+        ai.models.embedContent({
+          model,
+          contents: text.slice(0, 8000),
+          config: { outputDimensionality: 768 },
+        }),
+    });
+    const values = res.embeddings?.[0]?.values;
+    if (!values || values.length === 0) {
+      throw new CliError('Empty embedding returned from Gemini.', 'EMBED_ERROR', 1);
+    }
+    return l2Normalize(values);
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    wrapCliGeminiError(err);
+  }
 }
 
 async function aiClassifyNote(params: {
@@ -214,31 +314,42 @@ async function aiClassifyNote(params: {
     `Note text:\n${params.content.slice(0, 2000)}`,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.8-flash',
-    contents: prompt,
-    config: {
-      systemInstruction: 'You are DropKeep auto-folder router. Return valid JSON matching the schema.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          suggestedFolder: { type: Type.STRING },
-          suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          suggestedTitle: { type: Type.STRING },
-          reason: { type: Type.STRING },
-        },
-        required: ['suggestedFolder', 'suggestedTags', 'suggestedTitle', 'reason'],
-      },
-    },
-  });
+  try {
+    const { result: response } = await withModelRetryAndFallback({
+      models: getTextModelChain(process.env.GEMINI_TEXT_MODEL),
+      maxAttemptsPerModel: 3,
+      baseDelayMs: 600,
+      invoke: (model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction: 'You are DropKeep auto-folder router. Return valid JSON matching the schema.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                suggestedFolder: { type: Type.STRING },
+                suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                suggestedTitle: { type: Type.STRING },
+                reason: { type: Type.STRING },
+              },
+              required: ['suggestedFolder', 'suggestedTags', 'suggestedTitle', 'reason'],
+            },
+          },
+        }),
+    });
 
-  return JSON.parse((response.text ?? '{}').trim()) as {
-    suggestedFolder: string;
-    suggestedTags: string[];
-    suggestedTitle: string;
-    reason: string;
-  };
+    return JSON.parse((response.text ?? '{}').trim()) as {
+      suggestedFolder: string;
+      suggestedTags: string[];
+      suggestedTitle: string;
+      reason: string;
+    };
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    wrapCliGeminiError(err);
+  }
 }
 
 async function aiFormatNote(params: {
@@ -259,8 +370,9 @@ async function aiFormatNote(params: {
     'STRICT RULES:',
     '1. Preserve 100% of factual details: URLs, numbers, commands, code snippets, names, dates, prices, and caveats.',
     '2. Use clean Markdown: ## section headings where helpful, bullet lists, and - [ ] checkboxes for actionable tasks.',
-    '3. Do not invent facts or drop any detail from the original text.',
-    `4. Prefer an existing folder or subfolder from [${folderList}] if appropriate, or suggest "Parent/Subfolder".`,
+    '3. Keep uncertain deletions/changes intact inside `formattedContent` and add entries to `clarificationQuestions` asking before deleting or changing ambiguous lines.',
+    '4. Populate `suggestedAdditions` with 0-4 helpful opt-in additions (missing context, next steps, warnings). Do NOT insert them into formattedContent.',
+    `5. Prefer an existing folder or subfolder from [${folderList}] if appropriate, or suggest "Parent/Subfolder".`,
     '',
     `Current title: ${params.note.title}`,
     `Current folder: ${params.note.folder}`,
@@ -270,31 +382,97 @@ async function aiFormatNote(params: {
     params.note.content,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.8-flash',
-    contents: prompt,
-    config: {
-      systemInstruction: 'You are DropKeep, a meticulous personal knowledge organizer. Return valid JSON matching the schema.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          formattedContent: { type: Type.STRING },
-          suggestedFolder: { type: Type.STRING },
-          suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          summary: { type: Type.STRING },
-        },
-        required: ['title', 'formattedContent', 'suggestedFolder', 'suggestedTags', 'summary'],
-      },
-    },
-  });
+  try {
+    const { result: response } = await withModelRetryAndFallback({
+      models: getTextModelChain(process.env.GEMINI_TEXT_MODEL),
+      maxAttemptsPerModel: 3,
+      baseDelayMs: 600,
+      invoke: (model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are DropKeep, a meticulous personal knowledge organizer. Return valid JSON matching the schema.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                formattedContent: { type: Type.STRING },
+                suggestedFolder: { type: Type.STRING },
+                suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                summary: { type: Type.STRING },
+                clarificationQuestions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      kind: { type: Type.STRING },
+                      targetSnippet: { type: Type.STRING },
+                      question: { type: Type.STRING },
+                      reason: { type: Type.STRING },
+                      options: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            label: { type: Type.STRING },
+                            action: { type: Type.STRING },
+                            replacementText: { type: Type.STRING },
+                          },
+                          required: ['id', 'label', 'action'],
+                        },
+                      },
+                    },
+                    required: ['id', 'kind', 'targetSnippet', 'question', 'reason', 'options'],
+                  },
+                },
+                suggestedAdditions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                      title: { type: Type.STRING },
+                      contentToAdd: { type: Type.STRING },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['id', 'category', 'title', 'contentToAdd', 'reason'],
+                  },
+                },
+              },
+              required: [
+                'title',
+                'formattedContent',
+                'suggestedFolder',
+                'suggestedTags',
+                'summary',
+                'clarificationQuestions',
+                'suggestedAdditions',
+              ],
+            },
+          },
+        }),
+    });
 
-  return JSON.parse((response.text ?? '{}').trim()) as FormatNoteResult;
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as FormatNoteResult;
+    return {
+      ...parsed,
+      clarificationQuestions: normalizeClarificationQuestions(parsed.clarificationQuestions),
+      suggestedAdditions: normalizeSuggestedAdditions(parsed.suggestedAdditions),
+    };
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    wrapCliGeminiError(err);
+  }
 }
 
 async function aiOrganizeWorkspace(notes: Note[], folders: string[]): Promise<SmartOrganizePlan> {
-  const active = notes.filter((n) => !n.deletedAt && !n.isArchived);
+  const active = notes.filter((n) => !n.deletedAt && !n.isArchived && !n.isEncrypted);
   if (active.length === 0) {
     return { folderMoves: [], mergeProposals: [], linkProposals: [] };
   }
@@ -320,59 +498,71 @@ async function aiOrganizeWorkspace(notes: Note[], folders: string[]): Promise<Sm
     `Notes JSON: ${JSON.stringify(digestNotes)}`,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.8-flash',
-    contents: prompt,
-    config: {
-      systemInstruction: 'You are DropKeep Smart Organize. Return structured JSON proposals. Never propose merging locked notes.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          folderMoves: {
-            type: Type.ARRAY,
-            items: {
+  let response;
+  try {
+    ({ result: response } = await withModelRetryAndFallback({
+      models: getTextModelChain(process.env.GEMINI_TEXT_MODEL),
+      maxAttemptsPerModel: 3,
+      baseDelayMs: 650,
+      invoke: (model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction: 'You are DropKeep Smart Organize. Return structured JSON proposals. Never propose merging locked notes.',
+            responseMimeType: 'application/json',
+            responseSchema: {
               type: Type.OBJECT,
               properties: {
-                noteId: { type: Type.STRING },
-                suggestedFolder: { type: Type.STRING },
-                suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                reason: { type: Type.STRING },
+                folderMoves: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      noteId: { type: Type.STRING },
+                      suggestedFolder: { type: Type.STRING },
+                      suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['noteId', 'suggestedFolder', 'suggestedTags', 'reason'],
+                  },
+                },
+                mergeProposals: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      targetNoteId: { type: Type.STRING },
+                      sourceNoteIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      mergedTitle: { type: Type.STRING },
+                      mergedContent: { type: Type.STRING },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['targetNoteId', 'sourceNoteIds', 'mergedTitle', 'mergedContent', 'reason'],
+                  },
+                },
+                linkProposals: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      noteIdA: { type: Type.STRING },
+                      noteIdB: { type: Type.STRING },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['noteIdA', 'noteIdB', 'reason'],
+                  },
+                },
               },
-              required: ['noteId', 'suggestedFolder', 'suggestedTags', 'reason'],
+              required: ['folderMoves', 'mergeProposals', 'linkProposals'],
             },
           },
-          mergeProposals: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                targetNoteId: { type: Type.STRING },
-                sourceNoteIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                mergedTitle: { type: Type.STRING },
-                mergedContent: { type: Type.STRING },
-                reason: { type: Type.STRING },
-              },
-              required: ['targetNoteId', 'sourceNoteIds', 'mergedTitle', 'mergedContent', 'reason'],
-            },
-          },
-          linkProposals: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                noteIdA: { type: Type.STRING },
-                noteIdB: { type: Type.STRING },
-                reason: { type: Type.STRING },
-              },
-              required: ['noteIdA', 'noteIdB', 'reason'],
-            },
-          },
-        },
-        required: ['folderMoves', 'mergeProposals', 'linkProposals'],
-      },
-    },
-  });
+        }),
+    }));
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    wrapCliGeminiError(err);
+  }
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
     folderMoves?: Array<{ noteId: string; suggestedFolder: string; suggestedTags: string[]; reason: string }>;
@@ -400,300 +590,6 @@ async function aiOrganizeWorkspace(notes: Note[], folders: string[]): Promise<Sm
     ),
     linkProposals: (parsed.linkProposals || []).filter((l) => l.noteIdA !== l.noteIdB),
   };
-}
-
-// --- Node-compatible Multi-App Importers ---
-function mapKeepColor(keepColor?: string): NoteColor {
-  switch ((keepColor || '').toUpperCase()) {
-    case 'YELLOW':
-    case 'ORANGE':
-    case 'BROWN':
-      return 'amber';
-    case 'GREEN':
-    case 'TEAL':
-      return 'emerald';
-    case 'BLUE':
-    case 'CERULEAN':
-      return 'sky';
-    case 'PURPLE':
-      return 'violet';
-    case 'PINK':
-    case 'RED':
-      return 'rose';
-    case 'GRAY':
-      return 'slate';
-    default:
-      return 'default';
-  }
-}
-
-function parseKeepJsonString(
-  jsonText: string,
-  existingHashes: Set<string>
-): { note: Note | null; folder?: string; skippedDuplicate?: boolean; skippedTrashed?: boolean } {
-  let raw: {
-    title?: string;
-    textContent?: string;
-    listContent?: Array<{ text?: string; isChecked?: boolean }>;
-    labels?: Array<{ name?: string }>;
-    annotations?: Array<{ url?: string; title?: string }>;
-    isPinned?: boolean;
-    isArchived?: boolean;
-    isTrashed?: boolean;
-    color?: string;
-    createdTimestampUsec?: number;
-    userEditedTimestampUsec?: number;
-  };
-  try {
-    raw = JSON.parse(jsonText);
-  } catch {
-    return { note: null };
-  }
-  if (raw.isTrashed) return { note: null, skippedTrashed: true };
-
-  const parts: string[] = [];
-  if (raw.textContent?.trim()) parts.push(raw.textContent.trim());
-  if (Array.isArray(raw.listContent) && raw.listContent.length > 0) {
-    const checklist = raw.listContent
-      .filter((item) => typeof item.text === 'string' && item.text.trim().length > 0)
-      .map((item) => `${item.isChecked ? '- [x]' : '- [ ]'} ${item.text!.trim()}`)
-      .join('\n');
-    if (checklist) parts.push(checklist);
-  }
-  const combinedSoFar = parts.join('\n\n');
-  if (Array.isArray(raw.annotations) && raw.annotations.length > 0) {
-    const links = raw.annotations
-      .filter((a) => a.url && !combinedSoFar.includes(a.url))
-      .map((a) => (a.title ? `- [${a.title}](${a.url})` : `- ${a.url}`));
-    if (links.length > 0) parts.push(links.join('\n'));
-  }
-
-  const title = (raw.title || '').trim();
-  const content = parts.join('\n\n').trim();
-  if (!title && !content) return { note: null };
-
-  const createdMs = raw.createdTimestampUsec ? Math.round(raw.createdTimestampUsec / 1000) : Date.now();
-  const updatedMs = raw.userEditedTimestampUsec ? Math.round(raw.userEditedTimestampUsec / 1000) : createdMs;
-  const labels = Array.isArray(raw.labels) ? raw.labels.map((l) => (l.name || '').trim()).filter(Boolean) : [];
-  const tags = labels.map((l) => l.toLowerCase().replace(/\s+/g, '-'));
-  const folder = normalizeFolderPath(labels[0] || 'Keep Import');
-
-  const hash = sha256Hex(`${title}|${content}|${createdMs}|${labels.join(',')}`);
-  if (existingHashes.has(hash)) return { note: null, skippedDuplicate: true };
-  existingHashes.add(hash);
-
-  return {
-    note: {
-      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      title,
-      content,
-      folder,
-      tags,
-      color: mapKeepColor(raw.color),
-      isPinned: Boolean(raw.isPinned),
-      isArchived: Boolean(raw.isArchived),
-      isLocked: false,
-      attachments: [],
-      relatedNoteIds: [],
-      history: [],
-      takeoutSourceHash: hash,
-      createdAt: createdMs,
-      updatedAt: updatedMs,
-      deletedAt: null,
-    },
-    folder,
-  };
-}
-
-function parseMarkdownString(
-  rawText: string,
-  relPath: string,
-  existingHashes: Set<string>,
-  defaultFolder: string,
-  cleanNotionIds = false
-): { note: Note | null; folder?: string; skippedDuplicate?: boolean } {
-  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(rawText);
-  const meta: Record<string, string | string[] | boolean> = {};
-  let body = rawText;
-
-  if (fmMatch) {
-    body = fmMatch[2];
-    let currentKey: string | null = null;
-    for (const line of fmMatch[1].split(/\r?\n/)) {
-      const arr = /^\s*-\s+(.*)$/.exec(line);
-      if (arr && currentKey) {
-        const cur = Array.isArray(meta[currentKey]) ? (meta[currentKey] as string[]) : [];
-        meta[currentKey] = [...cur, arr[1].trim().replace(/^["']|["']$/g, '')];
-        continue;
-      }
-      currentKey = null;
-      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-      if (!kv) continue;
-      const k = kv[1].toLowerCase();
-      const v = kv[2].trim();
-      if (!v) {
-        currentKey = k;
-        meta[k] = [];
-      } else if (v.startsWith('[') && v.endsWith(']')) {
-        meta[k] = v.slice(1, -1).split(',').map((s) => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
-      } else if (v === 'true' || v === 'false') {
-        meta[k] = v === 'true';
-      } else {
-        meta[k] = v.replace(/^["']|["']$/g, '');
-      }
-    }
-  }
-
-  const cleanNotion = (s: string) => s.replace(/\s+[0-9a-f]{32}(\.[^.]+)?$/i, '$1').trim();
-  const parts = relPath.replace(/\\/g, '/').replace(/^\/+/, '').split('/').filter(Boolean);
-  const fileName = parts.pop() || 'Imported Note';
-  const baseTitle = (cleanNotionIds ? cleanNotion(fileName) : fileName).replace(/\.(md|markdown|txt)$/i, '');
-
-  let folder = defaultFolder;
-  if (typeof meta.folder === 'string' && meta.folder.trim()) {
-    folder = normalizeFolderPath(meta.folder);
-  } else if (parts.length > 0) {
-    folder = normalizeFolderPath((cleanNotionIds ? parts.map(cleanNotion) : parts).join('/'));
-  }
-
-  let title = typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : '';
-  let content = body.trim();
-  if (!title) {
-    const h1 = /^#\s+(.+)\r?\n?([\s\S]*)$/.exec(content);
-    if (h1) {
-      title = (cleanNotionIds ? cleanNotion(h1[1]) : h1[1]).trim();
-      content = h1[2].trim();
-    } else {
-      title = baseTitle;
-    }
-  }
-
-  const inlineTags = Array.from(
-    new Set(
-      (content.match(/(?:^|\s)#([A-Za-z][A-Za-z0-9_-]{1,30})/g) || []).map((m) =>
-        m.trim().slice(1).toLowerCase()
-      )
-    )
-  );
-  const fmTags = Array.isArray(meta.tags)
-    ? meta.tags.map((t) => String(t).replace(/^#/, '').toLowerCase())
-    : typeof meta.tags === 'string'
-    ? meta.tags.split(',').map((t) => t.trim().replace(/^#/, '').toLowerCase()).filter(Boolean)
-    : [];
-  const tags = Array.from(new Set([...fmTags, ...inlineTags]));
-
-  const hash = sha256Hex(`md|${folder}|${title}|${content}`);
-  if (existingHashes.has(hash)) return { note: null, skippedDuplicate: true };
-  existingHashes.add(hash);
-
-  const now = Date.now();
-  return {
-    note: {
-      id: `note-${now}-${Math.random().toString(36).slice(2, 8)}`,
-      title,
-      content,
-      folder,
-      tags,
-      color: 'default',
-      isPinned: Boolean(meta.pinned),
-      isArchived: Boolean(meta.archived),
-      isLocked: Boolean(meta.locked),
-      attachments: [],
-      relatedNoteIds: [],
-      history: [],
-      takeoutSourceHash: hash,
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-    },
-    folder,
-  };
-}
-
-function decodeXmlEntities(str: string): string {
-  return str
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ');
-}
-
-function parseEvernoteXmlNode(
-  xmlText: string,
-  existingHashes: Set<string>
-): { notes: Note[]; skippedDuplicates: number; folders: string[] } {
-  const notes: Note[] = [];
-  const folders = new Set<string>();
-  let skippedDuplicates = 0;
-
-  const noteBlocks = xmlText.match(/<note\b[^>]*>[\s\S]*?<\/note>/gi) || [];
-  for (const block of noteBlocks) {
-    const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
-    const title = decodeXmlEntities((titleMatch?.[1] || '').trim());
-
-    const contentMatch = /<content>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([\s\S]*?))<\/content>/i.exec(block);
-    const rawEnml = contentMatch?.[1] ?? contentMatch?.[2] ?? '';
-    const cleaned = rawEnml
-      .replace(/<en-todo\b[^>]*checked=["']true["'][^>]*\/?>/gi, '\n- [x] ')
-      .replace(/<en-todo\b[^>]*\/?>/gi, '\n- [ ] ')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(div|p|li|h[1-6])>/gi, '\n')
-      .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, label) => {
-        const cleanLabel = decodeXmlEntities(String(label).replace(/<[^>]+>/g, '').trim());
-        return cleanLabel && cleanLabel !== href ? `[${cleanLabel}](${href})` : href;
-      })
-      .replace(/<[^>]+>/g, '');
-    const content = decodeXmlEntities(cleaned).replace(/\n{3,}/g, '\n\n').trim();
-
-    const tags: string[] = [];
-    const tagRegex = /<tag>([\s\S]*?)<\/tag>/gi;
-    let tm: RegExpExecArray | null;
-    while ((tm = tagRegex.exec(block)) !== null) {
-      const t = decodeXmlEntities(tm[1]).trim().toLowerCase().replace(/\s+/g, '-');
-      if (t) tags.push(t);
-    }
-
-    const parseDate = (tagName: string): number => {
-      const m = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i').exec(block);
-      const dm = m ? /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(m[1].trim()) : null;
-      if (!dm) return Date.now();
-      return Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]), Number(dm[5]), Number(dm[6]));
-    };
-
-    const created = parseDate('created');
-    const updated = parseDate('updated');
-    const hash = sha256Hex(`enex|${title}|${content}|${created}`);
-    if (existingHashes.has(hash)) {
-      skippedDuplicates += 1;
-      continue;
-    }
-    existingHashes.add(hash);
-
-    const folder = 'Evernote Import';
-    folders.add(folder);
-    notes.push({
-      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      title,
-      content,
-      folder,
-      tags,
-      color: 'default',
-      isPinned: false,
-      isArchived: false,
-      isLocked: false,
-      attachments: [],
-      relatedNoteIds: [],
-      history: [],
-      takeoutSourceHash: hash,
-      createdAt: created,
-      updatedAt: updated,
-      deletedAt: null,
-    });
-  }
-
-  return { notes, skippedDuplicates, folders: Array.from(folders) };
 }
 
 function collectFilesRecursively(targetPath: string): Array<{ fullPath: string; relPath: string }> {
@@ -743,25 +639,31 @@ function printHelp(jsonMode: boolean) {
     defaultWorkspace: '.dropkeep/workspace.json',
     guardrails: {
       isLocked:
-        'Notes with isLocked=true block AI text rewrites (`format`) and AI merges (`organize`). Folder/tag classification leaves content untouched.',
+        'Notes with isLocked=true block AI text rewrites (`format`) and merges (`organize`, `merge`). Folder/tag classification leaves content untouched.',
     },
     commands: [
       'init [--workspace <path>] [--json]',
       'status [--workspace <path>] [--json]',
       'schema [--json]',
-      'list [--folder <path>] [--tag <tag>] [--archived] [--trashed] [--locked] [--query <q>] [--json]',
+      'list [--folder <path>] [--tag <tag>] [--archived] [--trashed] [--locked] [--upcoming] [--query <q>] [--json]',
+      'search <query> [--semantic] [--json]',
       'get <id> [--json]',
-      'add [--title <t>] [--content <text|->] [--folder <path>] [--tags <a,b>] [--pin] [--lock] [--auto-sort] [--json]',
-      'update <id> [--title <t>] [--content <text|->] [--append <text>] [--folder <path>] [--tags <a,b>] [--pin|--unpin] [--lock|--unlock] [--archive|--unarchive] [--json]',
+      'add [--title <t>] [--content <text|->] [--folder <path>] [--tags <a,b>] [--due <when>] [--pin] [--lock] [--auto-sort] [--json]',
+      'update <id> [--title <t>] [--content <text|->] [--append <text>] [--folder <path>] [--tags <a,b>] [--due <when>|--clear-due] [--pin|--unpin] [--lock|--unlock] [--archive|--unarchive] [--json]',
+      'move <id> <folderPath> [--json]',
+      'merge <targetId> <sourceId...> [--json]',
       'delete <id> [--permanent] [--json]',
       'restore <id> [--version <versionId>] [--json]',
       'history <id> [--json]',
-      'folders list|add|tree [path] [--json]',
-      'import <path...> [--format auto|keep|markdown|evernote|notion|dropkeep] [--json]',
-      'export <outPath> [--json]',
+      'folders list|add|tree|rename [path] [newPath] [--json]',
+      'import <path...> [--format auto|keep|markdown|evernote|notion|apple|bear|dropkeep] [--json]',
+      'export <outPath> [--format json|zip] [--json]',
+      'embed [--json]',
       'format <id> [--apply] [--json]',
+      'clean-all [--folder <path>] [--apply] [--json]',
       'classify <id> [--apply] [--json]',
       'organize [--apply] [--json]',
+      'sync [--bridge <url>] [--pin <pin>] [--direction both|push|pull] [--json]',
     ],
   };
 
@@ -805,6 +707,30 @@ async function main() {
   const wsPath = path.resolve(
     getStrFlag(flags, 'workspace') || process.env.DROPKEEP_WORKSPACE || '.dropkeep/workspace.json'
   );
+  const attachmentsDir = path.join(path.dirname(wsPath), 'attachments');
+
+  const saveNodeAttachment = (
+    bytes: Uint8Array,
+    fileName: string,
+    mimeType: string,
+    createdAt: number
+  ): Attachment => {
+    if (!fs.existsSync(attachmentsDir)) {
+      fs.mkdirSync(attachmentsDir, { recursive: true });
+    }
+    const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const safeName = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storedName = `${attId}_${safeName}`;
+    fs.writeFileSync(path.join(attachmentsDir, storedName), bytes);
+    return {
+      id: attId,
+      name: fileName,
+      mimeType,
+      size: bytes.byteLength,
+      localBlobKey: `fs:${storedName}`,
+      createdAt,
+    };
+  };
 
   if (command === 'init') {
     const ws = loadWorkspace(wsPath);
@@ -829,8 +755,10 @@ async function main() {
       activeNotes: active.length,
       pinnedNotes: active.filter((n) => n.isPinned).length,
       lockedNotes: active.filter((n) => n.isLocked).length,
+      embeddedNotes: active.filter((n) => Array.isArray(n.embedding) && n.embedding.length > 0).length,
       archivedNotes: ws.notes.filter((n) => !n.deletedAt && n.isArchived).length,
       trashedNotes: ws.notes.filter((n) => Boolean(n.deletedAt)).length,
+      purgedTombstones: Object.keys(ws.purgedNoteIds || {}).length,
       folders: ws.folders.filter((f) => !f.deletedAt).map((f) => f.name),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     };
@@ -838,7 +766,7 @@ async function main() {
       summary,
       [
         `Workspace: ${wsPath}`,
-        `Active: ${summary.activeNotes} | Pinned: ${summary.pinnedNotes} | Locked: ${summary.lockedNotes} | Archived: ${summary.archivedNotes} | Trash: ${summary.trashedNotes}`,
+        `Active: ${summary.activeNotes} | Pinned: ${summary.pinnedNotes} | Locked: ${summary.lockedNotes} | Embedded: ${summary.embeddedNotes} | Trash: ${summary.trashedNotes}`,
         `Folders (${summary.folders.length}): ${summary.folders.join(', ')}`,
       ],
       jsonMode
@@ -853,23 +781,25 @@ async function main() {
     const showArchived = getBoolFlag(flags, 'archived');
     const showTrashed = getBoolFlag(flags, 'trashed');
     const onlyLocked = getBoolFlag(flags, 'locked');
+    const onlyUpcoming = getBoolFlag(flags, 'upcoming');
 
-    const matched = ws.notes
-      .filter((n) => {
-        if (showTrashed) return Boolean(n.deletedAt);
-        if (n.deletedAt) return false;
-        if (showArchived) return n.isArchived;
-        if (n.isArchived) return false;
-        if (folderFilter && !isFolderOrDescendant(n.folder || 'Inbox', folderFilter)) return false;
-        if (tagFilter && !n.tags.some((t) => t.toLowerCase() === tagFilter)) return false;
-        if (onlyLocked && !n.isLocked) return false;
-        if (query) {
-          const hay = `${n.title}\n${n.content}\n${n.folder}\n${n.tags.join(' ')}`.toLowerCase();
-          if (!hay.includes(query)) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.updatedAt - a.updatedAt);
+    const base = ws.notes.filter((n) => {
+      if (showTrashed) return Boolean(n.deletedAt);
+      if (n.deletedAt) return false;
+      if (showArchived) return n.isArchived;
+      if (n.isArchived) return false;
+      if (folderFilter && !isFolderOrDescendant(n.folder || 'Inbox', folderFilter)) return false;
+      if (tagFilter && !n.tags.some((t) => t.toLowerCase() === tagFilter)) return false;
+      if (onlyLocked && !n.isLocked) return false;
+      if (onlyUpcoming && typeof n.dueAt !== 'number') return false;
+      return true;
+    });
+
+    const matched = query
+      ? searchNotesHybrid({ notes: base, rawQuery: query }).map((h) => h.note)
+      : onlyUpcoming
+      ? [...base].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity))
+      : [...base].sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.updatedAt - a.updatedAt);
 
     printOutput(
       { ok: true, count: matched.length, notes: matched },
@@ -877,8 +807,52 @@ async function main() {
         ? ['No matching notes.']
         : matched.map(
             (n) =>
-              `${n.id}  [${n.folder}]${n.isPinned ? ' *PIN' : ''}${n.isLocked ? ' [LOCKED]' : ''}  ${
-                n.title || '(Untitled)'
+              `${n.id}  [${n.folder}]${n.isPinned ? ' *PIN' : ''}${n.isLocked ? ' [LOCKED]' : ''}${
+                typeof n.dueAt === 'number' ? ` [DUE ${new Date(n.dueAt).toISOString().slice(0, 16)}]` : ''
+              }  ${n.title || '(Untitled)'}`
+          ),
+      jsonMode
+    );
+    return;
+  }
+
+  if (command === 'search') {
+    const rawQuery = positionals.slice(1).join(' ').trim();
+    if (!rawQuery) {
+      throw new CliError('Usage: dropkeep search <query> [--semantic] [--json]', 'MISSING_ARG');
+    }
+    const active = ws.notes.filter((n) => !n.deletedAt && !n.isArchived);
+    let queryEmbedding: number[] | null = null;
+    if (getBoolFlag(flags, 'semantic') && process.env.GEMINI_API_KEY) {
+      queryEmbedding = await aiEmbedText(rawQuery);
+    }
+    const hits = searchNotesHybrid({
+      notes: active,
+      rawQuery,
+      queryEmbedding,
+    });
+
+    printOutput(
+      {
+        ok: true,
+        query: rawQuery,
+        semanticUsed: Boolean(queryEmbedding),
+        count: hits.length,
+        hits: hits.map((h) => ({
+          id: h.note.id,
+          title: h.note.title,
+          folder: h.note.folder,
+          score: Number(h.score.toFixed(3)),
+          matchedIn: h.matchedIn,
+          note: h.note,
+        })),
+      },
+      hits.length === 0
+        ? ['No matching notes.']
+        : hits.map(
+            (h) =>
+              `${h.note.id}  (${h.score.toFixed(2)} via ${h.matchedIn.join(',') || 'filter'})  [${h.note.folder}]  ${
+                h.note.title || '(Untitled)'
               }`
           ),
       jsonMode
@@ -896,7 +870,9 @@ async function main() {
       [
         `ID: ${note.id}`,
         `Title: ${note.title || '(Untitled)'}`,
-        `Folder: ${note.folder} | Tags: ${note.tags.join(', ') || 'none'} | Locked: ${note.isLocked} | Pinned: ${note.isPinned}`,
+        `Folder: ${note.folder} | Tags: ${note.tags.join(', ') || 'none'} | Locked: ${note.isLocked} | Pinned: ${note.isPinned}${
+          typeof note.dueAt === 'number' ? ` | Due: ${new Date(note.dueAt).toISOString()}` : ''
+        }`,
         '---',
         note.content,
       ],
@@ -923,6 +899,11 @@ async function main() {
     const sacred = looksLikeSacredContent(content);
     const isLocked = getBoolFlag(flags, 'lock');
     let finalTitle = title;
+    const dueFlag = getStrFlag(flags, 'due');
+    const dueAt =
+      dueFlag !== undefined
+        ? parseDueInput(dueFlag)
+        : extractDueDateFromText(`${title}\n${content}`)?.dueAt ?? null;
 
     if (getBoolFlag(flags, 'auto-sort')) {
       const existingFolders = ws.folders.filter((f) => !f.deletedAt).map((f) => f.name);
@@ -942,6 +923,7 @@ async function main() {
       isPinned: getBoolFlag(flags, 'pin'),
       isArchived: false,
       isLocked,
+      dueAt,
       attachments: [],
       relatedNoteIds: [],
       history: [],
@@ -962,7 +944,9 @@ async function main() {
         sacredHeuristic: sacred,
       },
       [
-        `Created ${note.id} in [${note.folder}]${note.isLocked ? ' (Sacred Locked)' : ''}`,
+        `Created ${note.id} in [${note.folder}]${note.isLocked ? ' (Sacred Locked)' : ''}${
+          typeof note.dueAt === 'number' ? ` · Due ${new Date(note.dueAt).toISOString()}` : ''
+        }`,
         sacred.isSacred && !note.isLocked ? `Hint: ${sacred.reason} — consider --lock.` : '',
       ].filter(Boolean),
       jsonMode
@@ -982,8 +966,10 @@ async function main() {
     const appendFlag = getStrFlag(flags, 'append');
     const nextFolderFlag = getStrFlag(flags, 'folder');
     const nextTagsFlag = getStrFlag(flags, 'tags');
+    const dueFlag = getStrFlag(flags, 'due');
+    const clearDue = getBoolFlag(flags, 'clear-due');
 
-    let updatedTitle = nextTitle !== undefined ? nextTitle : note.title;
+    const updatedTitle = nextTitle !== undefined ? nextTitle : note.title;
     let updatedContent = note.content;
     if (nextContentFlag !== undefined) {
       updatedContent = readStdinIfDash(nextContentFlag);
@@ -1005,12 +991,20 @@ async function main() {
             .filter(Boolean)
         : note.tags;
 
+    const nextDueAt = clearDue
+      ? null
+      : dueFlag !== undefined
+      ? parseDueInput(dueFlag)
+      : note.dueAt;
+
     const updated: Note = {
       ...note,
       title: updatedTitle,
       content: updatedContent,
       folder,
       tags,
+      dueAt: nextDueAt,
+      remindedAt: dueFlag !== undefined || clearDue ? undefined : note.remindedAt,
       isPinned: getBoolFlag(flags, 'pin') ? true : getBoolFlag(flags, 'unpin') ? false : note.isPinned,
       isLocked: getBoolFlag(flags, 'lock') ? true : getBoolFlag(flags, 'unlock') ? false : note.isLocked,
       isArchived: getBoolFlag(flags, 'archive') ? true : getBoolFlag(flags, 'unarchive') ? false : note.isArchived,
@@ -1030,6 +1024,83 @@ async function main() {
     return;
   }
 
+  if (command === 'move') {
+    const id = positionals[1];
+    const dest = positionals[2];
+    if (!id || !dest) throw new CliError('Usage: dropkeep move <id> <folderPath>', 'MISSING_ARG');
+    const idx = ws.notes.findIndex((n) => n.id === id);
+    if (idx < 0) throw new CliError(`Note not found: ${id}`, 'NOT_FOUND');
+    const normalized = normalizeFolderPath(dest);
+    ws.notes[idx] = { ...ws.notes[idx], folder: normalized, updatedAt: Date.now() };
+    ws.folders = ensureFolderHierarchy([normalized], ws.folders);
+    saveWorkspace(wsPath, ws);
+    printOutput(
+      { ok: true, noteId: id, folder: normalized },
+      [`Moved ${id} -> [${normalized}]`],
+      jsonMode
+    );
+    return;
+  }
+
+  if (command === 'merge') {
+    const targetId = positionals[1];
+    const sourceIds = positionals.slice(2);
+    if (!targetId || sourceIds.length === 0) {
+      throw new CliError('Usage: dropkeep merge <targetId> <sourceId...>', 'MISSING_ARG');
+    }
+    const target = ws.notes.find((n) => n.id === targetId);
+    if (!target) throw new CliError(`Target note not found: ${targetId}`, 'NOT_FOUND');
+    if (target.isLocked) {
+      throw new CliError(
+        `Cannot merge into Sacred Locked note "${targetId}".`,
+        'LOCKED_NOTE_GUARDRAIL',
+        3
+      );
+    }
+
+    const sources: Note[] = [];
+    for (const sid of sourceIds) {
+      if (sid === targetId) continue;
+      const s = ws.notes.find((n) => n.id === sid);
+      if (!s) throw new CliError(`Source note not found: ${sid}`, 'NOT_FOUND');
+      if (s.isLocked) {
+        throw new CliError(
+          `Cannot merge Sacred Locked source note "${sid}".`,
+          'LOCKED_NOTE_GUARDRAIL',
+          3
+        );
+      }
+      sources.push(s);
+    }
+    if (sources.length === 0) {
+      throw new CliError('Provide at least one distinct source note ID.', 'MISSING_ARG');
+    }
+
+    const now = Date.now();
+    target.history = [makeVersion(target, 'merge'), ...(target.history || [])].slice(0, 40);
+    const additions = sources
+      .map((s) => [s.title.trim(), s.content.trim()].filter(Boolean).join('\n'))
+      .filter(Boolean);
+    target.content = [target.content.trim(), ...additions].filter(Boolean).join('\n\n');
+    target.tags = Array.from(new Set([...target.tags, ...sources.flatMap((s) => s.tags)]));
+    target.attachments = [...(target.attachments || []), ...sources.flatMap((s) => s.attachments || [])];
+    target.updatedAt = now;
+
+    for (const s of sources) {
+      s.deletedAt = now;
+      s.isPinned = false;
+      s.updatedAt = now;
+    }
+
+    saveWorkspace(wsPath, ws);
+    printOutput(
+      { ok: true, targetId: target.id, mergedSourceIds: sources.map((s) => s.id), note: target },
+      [`Merged ${sources.length} note(s) into ${target.id} (snapshot saved in History).`],
+      jsonMode
+    );
+    return;
+  }
+
   if (command === 'delete') {
     const id = positionals[1];
     if (!id) throw new CliError('Usage: dropkeep delete <id> [--permanent]', 'MISSING_ARG');
@@ -1037,9 +1108,11 @@ async function main() {
     if (idx < 0) throw new CliError(`Note not found: ${id}`, 'NOT_FOUND');
 
     if (getBoolFlag(flags, 'permanent')) {
+      const now = Date.now();
       ws.notes.splice(idx, 1);
+      ws.purgedNoteIds = { ...(ws.purgedNoteIds || {}), [id]: now };
       saveWorkspace(wsPath, ws);
-      printOutput({ ok: true, deletedPermanent: id }, [`Permanently deleted ${id}`], jsonMode);
+      printOutput({ ok: true, deletedPermanent: id, purgedAt: now }, [`Permanently deleted ${id}`], jsonMode);
       return;
     }
 
@@ -1106,6 +1179,28 @@ async function main() {
       printOutput({ ok: true, folder: normalized }, [`Ensured folder hierarchy: ${normalized}`], jsonMode);
       return;
     }
+    if (sub === 'rename') {
+      const oldPath = positionals[2];
+      const newPath = positionals[3];
+      if (!oldPath || !newPath) {
+        throw new CliError('Usage: dropkeep folders rename <Old/Path> <New/Path>', 'MISSING_ARG');
+      }
+      const renamed = renameFolderHierarchy({
+        oldPath,
+        newPath,
+        folders: ws.folders,
+        notes: ws.notes,
+      });
+      ws.folders = renamed.folders;
+      ws.notes = renamed.notes;
+      saveWorkspace(wsPath, ws);
+      printOutput(
+        { ok: true, renamedTo: renamed.renamedPath, movedNotesCount: renamed.movedNotesCount },
+        [`Renamed folder to "${renamed.renamedPath}" (${renamed.movedNotesCount} notes updated).`],
+        jsonMode
+      );
+      return;
+    }
     const activeNotes = ws.notes.filter((n) => !n.deletedAt && !n.isArchived);
     const tree = buildFolderTree(ws.folders, activeNotes, 'alpha');
     if (sub === 'tree') {
@@ -1120,7 +1215,10 @@ async function main() {
   if (command === 'import') {
     const targets = positionals.slice(1);
     if (targets.length === 0) {
-      throw new CliError('Usage: dropkeep import <path...> [--format auto|keep|markdown|evernote|notion|dropkeep]', 'MISSING_ARG');
+      throw new CliError(
+        'Usage: dropkeep import <path...> [--format auto|keep|markdown|evernote|notion|apple|bear|dropkeep]',
+        'MISSING_ARG'
+      );
     }
     const format = (getStrFlag(flags, 'format') || 'auto') as CliImportFormat;
     const existingHashes = new Set(ws.notes.map((n) => n.takeoutSourceHash).filter((h): h is string => Boolean(h)));
@@ -1130,14 +1228,49 @@ async function main() {
     const newFolders: string[] = [];
     let skippedDuplicates = 0;
     let skippedTrashed = 0;
+    let importedAttachments = 0;
 
     for (const target of targets) {
       for (const { fullPath, relPath } of collectFilesRecursively(target)) {
         const lower = relPath.toLowerCase();
 
         if (format === 'evernote' || lower.endsWith('.enex')) {
-          const xml = fs.readFileSync(fullPath, 'utf8');
-          const res = parseEvernoteXmlNode(xml, existingHashes);
+          const xmlText = fs.readFileSync(fullPath, 'utf8');
+          const res = await parseEnexXml({
+            xmlText,
+            existingHashes,
+            onResource: async ({ bytes, mimeType, fileName, createdAt }) =>
+              saveNodeAttachment(bytes, fileName, mimeType, createdAt),
+          });
+          importedNotes.push(...res.notes);
+          newFolders.push(...res.folders);
+          skippedDuplicates += res.skippedDuplicates;
+          importedAttachments += res.importedAttachments;
+          continue;
+        }
+
+        if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+          const htmlText = fs.readFileSync(fullPath, 'utf8');
+          const res = await parseAppleNotesHtml({
+            htmlText,
+            relativePath: relPath,
+            existingHashes,
+          });
+          if (res.skippedDuplicate) skippedDuplicates += 1;
+          else if (res.note) {
+            importedNotes.push(res.note);
+            newFolders.push(res.folder);
+          }
+          continue;
+        }
+
+        if ((format === 'notion' && lower.endsWith('.csv')) || lower.endsWith('.csv')) {
+          const csvText = fs.readFileSync(fullPath, 'utf8');
+          const res = await parseCsvNotes({
+            csvText,
+            existingHashes,
+            defaultFolder: format === 'notion' ? 'Notion Import' : 'Imported CSV',
+          });
           importedNotes.push(...res.notes);
           newFolders.push(...res.folders);
           skippedDuplicates += res.skippedDuplicates;
@@ -1146,17 +1279,30 @@ async function main() {
 
         if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
           const text = fs.readFileSync(fullPath, 'utf8');
-          const res = parseMarkdownString(
-            text,
-            relPath,
-            existingHashes,
-            format === 'notion' ? 'Notion Import' : 'Markdown Import',
-            format === 'notion'
-          );
-          if (res.skippedDuplicate) skippedDuplicates += 1;
-          else if (res.note) {
-            importedNotes.push(res.note);
-            if (res.folder) newFolders.push(res.folder);
+          if (format === 'bear') {
+            const res = await parseBearMarkdownNote({
+              rawText: text,
+              relativePath: relPath,
+              existingHashes,
+            });
+            if (res.skippedDuplicate) skippedDuplicates += 1;
+            else if (res.note) {
+              importedNotes.push(res.note);
+              newFolders.push(res.folder);
+            }
+          } else {
+            const res = await parseMarkdownNote({
+              rawText: text,
+              relativePath: relPath,
+              existingHashes,
+              defaultFolder: format === 'notion' ? 'Notion Import' : 'Markdown Import',
+              cleanNotionIds: format === 'notion',
+            });
+            if (res.skippedDuplicate) skippedDuplicates += 1;
+            else if (res.note) {
+              importedNotes.push(res.note);
+              newFolders.push(res.folder);
+            }
           }
           continue;
         }
@@ -1185,10 +1331,18 @@ async function main() {
               existingHashes.add(hash);
               const folder = normalizeFolderPath(n.folder || 'Inbox');
               newFolders.push(folder);
-              importedNotes.push({ ...n, folder });
+              importedNotes.push({
+                ...n,
+                folder,
+                color: (n.color || 'default') as NoteColor,
+                attachments: n.attachments || [],
+                relatedNoteIds: n.relatedNoteIds || [],
+                history: n.history || [],
+                tags: n.tags || [],
+              });
             }
           } else {
-            const res = parseKeepJsonString(text, existingHashes);
+            const res = await parseKeepJsonNote({ jsonText: text, existingHashes });
             if (res.skippedTrashed) skippedTrashed += 1;
             else if (res.skippedDuplicate) skippedDuplicates += 1;
             else if (res.note) {
@@ -1199,36 +1353,159 @@ async function main() {
           continue;
         }
 
-        if (lower.endsWith('.zip')) {
+        if (lower.endsWith('.zip') || lower.endsWith('.bear2bk')) {
           const buf = fs.readFileSync(fullPath);
+          if (format === 'bear' || lower.endsWith('.bear2bk')) {
+            const bearRes = await parseBearArchiveZip({
+              file: buf,
+              existingHashes,
+              onAsset: async ({ bytes, fileName, mimeType }) =>
+                saveNodeAttachment(bytes, fileName, mimeType, Date.now()),
+            });
+            importedNotes.push(...bearRes.notes);
+            newFolders.push(...bearRes.folders);
+            skippedDuplicates += bearRes.skippedDuplicates;
+            importedAttachments += bearRes.importedAttachments;
+            continue;
+          }
+
           const zip = await JSZip.loadAsync(buf);
+          const dkSnapshot = zip.file('dropkeep-workspace.json');
+          if (dkSnapshot && format !== 'keep') {
+            const rawSnap = await dkSnapshot.async('string');
+            const parsedSnap = JSON.parse(rawSnap) as { notes?: Note[] };
+            const entryByAttPrefix = Object.values(zip.files).filter((e) => !e.dir);
+            for (const n of Array.isArray(parsedSnap.notes) ? parsedSnap.notes : []) {
+              if (n.deletedAt) {
+                skippedTrashed += 1;
+                continue;
+              }
+              const hash = sha256Hex(`dk|${n.id}|${n.title}|${n.content}`);
+              if (existingIds.has(n.id) || existingHashes.has(hash)) {
+                skippedDuplicates += 1;
+                continue;
+              }
+              existingIds.add(n.id);
+              existingHashes.add(hash);
+              const restoredAtts: Attachment[] = [];
+              for (const att of n.attachments || []) {
+                const match = entryByAttPrefix.find(
+                  (e) =>
+                    e.name.startsWith(`attachments/${n.id}/`) &&
+                    e.name.toLowerCase().endsWith(att.name.toLowerCase())
+                );
+                if (match) {
+                  const bytes = await match.async('uint8array');
+                  importedAttachments += 1;
+                  restoredAtts.push(saveNodeAttachment(bytes, att.name, att.mimeType, att.createdAt));
+                } else {
+                  restoredAtts.push(att);
+                }
+              }
+              const folder = normalizeFolderPath(n.folder || 'Inbox');
+              newFolders.push(folder);
+              importedNotes.push({
+                ...n,
+                folder,
+                color: (n.color || 'default') as NoteColor,
+                attachments: restoredAtts,
+                relatedNoteIds: n.relatedNoteIds || [],
+                history: n.history || [],
+                tags: n.tags || [],
+              });
+            }
+            continue;
+          }
+
           const entries = Object.values(zip.files).filter((e) => !e.dir);
+          const htmlEntries = entries.filter((e) => /\.(html|htm)$/i.test(e.name));
           const mdEntries = entries.filter((e) => /\.(md|markdown|txt)$/i.test(e.name));
+          const csvEntries = entries.filter((e) => /\.csv$/i.test(e.name));
           const jsonEntries = entries.filter(
             (e) => e.name.toLowerCase().endsWith('.json') && !e.name.toLowerCase().includes('labels.json')
           );
-          const useMd = (format === 'markdown' || format === 'notion' || (jsonEntries.length === 0 && mdEntries.length > 0)) && format !== 'keep';
+
+          if (format === 'apple' || (htmlEntries.length > 0 && jsonEntries.length === 0 && mdEntries.length === 0)) {
+            for (const entry of htmlEntries) {
+              const htmlText = await entry.async('string');
+              const res = await parseAppleNotesHtml({
+                htmlText,
+                relativePath: entry.name,
+                existingHashes,
+              });
+              if (res.skippedDuplicate) skippedDuplicates += 1;
+              else if (res.note) {
+                importedNotes.push(res.note);
+                newFolders.push(res.folder);
+              }
+            }
+            continue;
+          }
+
+          const useMd =
+            (format === 'markdown' ||
+              format === 'notion' ||
+              (jsonEntries.length === 0 && (mdEntries.length > 0 || csvEntries.length > 0))) &&
+            format !== 'keep';
 
           if (useMd) {
             for (const entry of mdEntries) {
               const text = await entry.async('string');
-              const res = parseMarkdownString(
-                text,
-                entry.name,
+              const res = await parseMarkdownNote({
+                rawText: text,
+                relativePath: entry.name,
                 existingHashes,
-                format === 'notion' ? 'Notion Import' : 'Markdown Import',
-                format === 'notion'
-              );
+                defaultFolder: format === 'notion' ? 'Notion Import' : 'Markdown Import',
+                cleanNotionIds: format === 'notion',
+              });
               if (res.skippedDuplicate) skippedDuplicates += 1;
               else if (res.note) {
                 importedNotes.push(res.note);
-                if (res.folder) newFolders.push(res.folder);
+                newFolders.push(res.folder);
               }
+            }
+            for (const entry of csvEntries) {
+              const text = await entry.async('string');
+              const res = await parseCsvNotes({
+                csvText: text,
+                existingHashes,
+                defaultFolder: format === 'notion' ? 'Notion Import' : 'Imported CSV',
+              });
+              importedNotes.push(...res.notes);
+              newFolders.push(...res.folders);
+              skippedDuplicates += res.skippedDuplicates;
             }
           } else {
             for (const entry of jsonEntries) {
               const text = await entry.async('string');
-              const res = parseKeepJsonString(text, existingHashes);
+              const dirIdx = entry.name.lastIndexOf('/');
+              const dir = dirIdx >= 0 ? entry.name.slice(0, dirIdx + 1) : '';
+              const res = await parseKeepJsonNote({
+                jsonText: text,
+                existingHashes,
+                resolveAttachment: async (att, createdMs) => {
+                  if (!att.filePath) return null;
+                  const targetBase = att.filePath.split('/').pop()?.toLowerCase() || att.filePath.toLowerCase();
+                  const candidatePath = dir ? `${dir}${att.filePath}` : att.filePath;
+                  const matched =
+                    zip.file(candidatePath) ||
+                    zip.file(att.filePath) ||
+                    entries.find(
+                      (e) =>
+                        e.name.toLowerCase().endsWith(`/${targetBase}`) ||
+                        e.name.toLowerCase() === targetBase
+                    );
+                  if (!matched) return null;
+                  const bytes = await matched.async('uint8array');
+                  importedAttachments += 1;
+                  return saveNodeAttachment(
+                    bytes,
+                    att.filePath.split('/').pop() || 'attachment',
+                    att.mimetype || 'application/octet-stream',
+                    createdMs
+                  );
+                },
+              });
               if (res.skippedTrashed) skippedTrashed += 1;
               else if (res.skippedDuplicate) skippedDuplicates += 1;
               else if (res.note) {
@@ -1251,13 +1528,14 @@ async function main() {
       {
         ok: true,
         importedCount: importedNotes.length,
+        importedAttachments,
         skippedDuplicates,
         skippedTrashed,
         newFolders: Array.from(new Set(newFolders)),
         importedIds: importedNotes.map((n) => n.id),
       },
       [
-        `Imported ${importedNotes.length} notes (${skippedDuplicates} duplicates, ${skippedTrashed} trashed skipped).`,
+        `Imported ${importedNotes.length} notes (${importedAttachments} attachments, ${skippedDuplicates} duplicates, ${skippedTrashed} trashed skipped).`,
       ],
       jsonMode
     );
@@ -1266,12 +1544,65 @@ async function main() {
 
   if (command === 'export') {
     const outPath = positionals[1];
-    if (!outPath) throw new CliError('Usage: dropkeep export <outPath.json>', 'MISSING_ARG');
+    if (!outPath) throw new CliError('Usage: dropkeep export <outPath> [--format json|zip]', 'MISSING_ARG');
     const resolvedOut = path.resolve(outPath);
+    const expFormat = getStrFlag(flags, 'format') || (resolvedOut.toLowerCase().endsWith('.zip') ? 'zip' : 'json');
+
+    if (expFormat === 'zip') {
+      const zipRes = await exportWorkspaceZipArchive({
+        notes: ws.notes,
+        folders: ws.folders.filter((f) => !f.deletedAt).map((f) => f.name),
+        purgedNoteIds: ws.purgedNoteIds || {},
+        readAttachmentBytes: async (localBlobKey) => {
+          if (!localBlobKey.startsWith('fs:')) return null;
+          const diskPath = path.join(attachmentsDir, localBlobKey.slice(3));
+          return fs.existsSync(diskPath) ? new Uint8Array(fs.readFileSync(diskPath)) : null;
+        },
+      });
+      const outDir = path.dirname(resolvedOut);
+      if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(resolvedOut, zipRes.uint8);
+      printOutput(
+        {
+          ok: true,
+          format: 'zip',
+          exportedTo: resolvedOut,
+          notes: zipRes.exportedNotes,
+          attachments: zipRes.exportedAttachments,
+        },
+        [
+          `Exported portable DropKeep ZIP (${zipRes.exportedNotes} notes, ${zipRes.exportedAttachments} attachments) to ${resolvedOut}`,
+        ],
+        jsonMode
+      );
+      return;
+    }
+
     saveWorkspace(resolvedOut, ws);
     printOutput(
-      { ok: true, exportedTo: resolvedOut, notes: ws.notes.length, folders: ws.folders.length },
+      { ok: true, format: 'json', exportedTo: resolvedOut, notes: ws.notes.length, folders: ws.folders.length },
       [`Exported DropKeep workspace JSON (${ws.notes.length} notes) to ${resolvedOut}`],
+      jsonMode
+    );
+    return;
+  }
+
+  if (command === 'embed') {
+    const active = ws.notes.filter((n) => !n.deletedAt && !n.isEncrypted && (n.title.trim() || n.content.trim()));
+    let updatedCount = 0;
+    for (const note of active) {
+      const combined = `${note.title}\n${note.content}`.trim();
+      if (combined.length < 10) continue;
+      const hash = sha256Hex(combined);
+      if (note.embedding && note.embedding.length > 0 && note.embeddingTextHash === hash) continue;
+      note.embedding = await aiEmbedText(combined);
+      note.embeddingTextHash = hash;
+      updatedCount += 1;
+    }
+    saveWorkspace(wsPath, ws);
+    printOutput(
+      { ok: true, embeddedCount: updatedCount, totalActive: active.length },
+      [`Generated 768-d L2 embeddings for ${updatedCount} note(s).`],
       jsonMode
     );
     return;
@@ -1309,6 +1640,91 @@ async function main() {
       [
         `${apply ? 'Applied' : 'Previewed'} Gemini format for ${id} -> [${result.suggestedFolder}]`,
         `Summary: ${result.summary}`,
+        ...(result.clarificationQuestions?.length
+          ? [
+              `Clarification questions (${result.clarificationQuestions.length}):`,
+              ...result.clarificationQuestions.map((q) => `  ? ${q.question}`),
+            ]
+          : []),
+        ...(result.suggestedAdditions?.length
+          ? [
+              `Suggested additions (${result.suggestedAdditions.length}):`,
+              ...result.suggestedAdditions.map((a) => `  + ${a.title} (${a.category})`),
+            ]
+          : []),
+      ],
+      jsonMode
+    );
+    return;
+  }
+
+  if (command === 'clean-all') {
+    const folderFilter = getStrFlag(flags, 'folder');
+    const apply = getBoolFlag(flags, 'apply');
+    const existingFolders = ws.folders.filter((f) => !f.deletedAt).map((f) => f.name);
+    const { eligible, excludedLockedCount, excludedEncryptedCount } =
+      filterEligibleNotesForClean(ws.notes, { folderFilter });
+
+    const results: Array<{ noteId: string; result: FormatNoteResult }> = [];
+    const newFolderPaths: string[] = [];
+
+    for (const note of eligible) {
+      const formatted = await aiFormatNote({ note, existingFolders });
+      results.push({ noteId: note.id, result: formatted });
+
+      if (apply) {
+        const idx = ws.notes.findIndex((n) => n.id === note.id);
+        if (idx >= 0) {
+          const targetFolder = normalizeFolderPath(formatted.suggestedFolder || note.folder);
+          newFolderPaths.push(targetFolder);
+          const snapshot = makeVersion(note, 'ai-clean');
+          ws.notes[idx] = {
+            ...note,
+            title: formatted.title || note.title,
+            content: formatted.formattedContent || note.content,
+            folder: targetFolder,
+            tags: Array.from(
+              new Set([...note.tags, ...(formatted.suggestedTags || []).map((t) => t.toLowerCase())])
+            ),
+            history: [snapshot, ...(note.history || [])].slice(0, 40),
+            updatedAt: Date.now(),
+          };
+        }
+      }
+    }
+
+    if (apply && results.length > 0) {
+      if (newFolderPaths.length > 0) {
+        ws.folders = ensureFolderHierarchy(newFolderPaths, ws.folders);
+      }
+      saveWorkspace(wsPath, ws);
+    }
+
+    const totalQuestions = results.reduce(
+      (acc, r) => acc + (r.result.clarificationQuestions?.length || 0),
+      0
+    );
+    const totalSuggestions = results.reduce(
+      (acc, r) => acc + (r.result.suggestedAdditions?.length || 0),
+      0
+    );
+
+    printOutput(
+      {
+        ok: true,
+        applied: apply,
+        processedCount: results.length,
+        excludedLockedCount,
+        excludedEncryptedCount,
+        totalQuestions,
+        totalSuggestions,
+        items: results,
+      },
+      [
+        `${apply ? 'Applied' : 'Previewed'} auto-clean on ${results.length} unlocked notes (skipped ${
+          excludedLockedCount + excludedEncryptedCount
+        } Sacred Locked/encrypted).`,
+        `Questions awaiting confirmation: ${totalQuestions} | Suggested additions: ${totalSuggestions}`,
       ],
       jsonMode
     );
@@ -1416,6 +1832,59 @@ async function main() {
       [
         `Smart Organize (${apply ? 'applied' : 'dry-run'}): ${plan.folderMoves.length} moves, ${plan.mergeProposals.length} merges, ${plan.linkProposals.length} links`,
       ],
+      jsonMode
+    );
+    return;
+  }
+
+  if (command === 'sync') {
+    const bridgeBase = (getStrFlag(flags, 'bridge') || 'http://localhost:3000').replace(/\/+$/, '');
+    const pin = getStrFlag(flags, 'pin') || process.env.DROPKEEP_ACCESS_PIN || '';
+    const direction = getStrFlag(flags, 'direction') || 'both';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (pin) headers['X-DropKeep-Pin'] = pin;
+
+    const getRes = await fetch(`${bridgeBase}/api/bridge/workspace`, { headers });
+    if (!getRes.ok) {
+      throw new CliError(`Bridge GET failed (${getRes.status})`, 'BRIDGE_ERROR', 1);
+    }
+    const remoteData = (await getRes.json()) as {
+      exists: boolean;
+      workspace: WorkspaceFile | null;
+    };
+
+    const remoteWs = remoteData.workspace;
+    const purged = mergePurgedIds(ws.purgedNoteIds || {}, remoteWs?.purgedNoteIds || {});
+    let finalNotes = ws.notes;
+    let finalFolders = ws.folders;
+
+    if (direction === 'pull' && remoteWs) {
+      finalNotes = mergeNotesLWW([], remoteWs.notes || [], purged).notes;
+      finalFolders = remoteWs.folders || ws.folders;
+    } else if (direction === 'both' && remoteWs) {
+      finalNotes = mergeNotesLWW(ws.notes, remoteWs.notes || [], purged).notes;
+      finalFolders = mergeFoldersLWW(ws.folders, remoteWs.folders || []);
+    }
+
+    ws.notes = finalNotes;
+    ws.folders = finalFolders;
+    ws.purgedNoteIds = purged;
+    saveWorkspace(wsPath, ws);
+
+    if (direction === 'both' || direction === 'push') {
+      const postRes = await fetch(`${bridgeBase}/api/bridge/workspace`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(ws),
+      });
+      if (!postRes.ok) {
+        throw new CliError(`Bridge POST failed (${postRes.status})`, 'BRIDGE_ERROR', 1);
+      }
+    }
+
+    printOutput(
+      { ok: true, direction, bridge: bridgeBase, notes: ws.notes.length, folders: ws.folders.length },
+      [`Synchronized workspace (${direction}) with ${bridgeBase} (${ws.notes.length} notes).`],
       jsonMode
     );
     return;

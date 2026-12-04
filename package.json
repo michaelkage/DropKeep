@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "main": "electron/main.ts",
   "bin": {
     "dropkeep": "./src/cli.ts"
   },
@@ -11,8 +12,11 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
+    "electron:dev": "DROPKEEP_SERVER_URL=http://localhost:3000 electron .",
+    "electron:build": "npm run build && electron-builder --config electron-builder.yml",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "vitest run",
     "cli": "tsx src/cli.ts"
   },
   "dependencies": {
@@ -34,6 +38,7 @@
     "workbox-precaching": "^7.4.1"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -42,6 +47,6 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "vitest": "^5.1.2"
   }
 }

@@ -520,7 +520,7 @@
       </div>
       <div class="fact-cell">
         <div class="fact-label">AI Models &amp; Proxy Routes</div>
-        <div class="fact-value">gemini-3.8-flash (JSON) · gemini-embedding-001 (768d L2) · /api/gemini/*</div>
+        <div class="fact-value">gemini-4-hydrogen (+ 3.1-flash-lite fallback) · gemini-embedding-001 · /api/gemini/*</div>
       </div>
       <div class="fact-cell">
         <div class="fact-label">Sync &amp; Offline Capture</div>
@@ -678,18 +678,18 @@
           </tr>
           <tr>
             <td><strong>AI Format / Organize / Embed</strong><br/><code>server.ts</code> · <code>api/gemini.ts</code><br/><code>functions/api/gemini/[[path]].ts</code></td>
-            <td>Express server and Vercel/Cloudflare edge proxies forward only allowlisted actions: <code>gemini-3.8-flash:generateContent</code> and <code>gemini-embedding-001:embedContent</code> (768-dim L2-normalized), enforcing optional timing-safe <code>DROPKEEP_ACCESS_PIN</code>.</td>
+            <td>Express server and Vercel/Cloudflare edge proxies forward only allowlisted actions (<code>gemini-4-hydrogen:generateContent</code> with <code>gemini-3.1-flash-lite</code> automatic fallback on 503/429, plus <code>gemini-embedding-001</code>) with jittered exponential backoff and optional PIN session cookies.</td>
             <td>Requires online connectivity and server-side <code>GEMINI_API_KEY</code>. Offline clients fall back cleanly to Tier-1 exact-URL and token Jaccard duplicate detection and local capture.</td>
           </tr>
           <tr>
             <td><strong>Agent CLI Mode</strong><br/><code>src/cli.ts</code></td>
-            <td>Node/<code>tsx</code> CLI supporting CRUD, version history/restore, folder trees, multi-app import/export, <code>schema</code> introspection, <code>--json</code> output, and Gemini AI commands.</td>
-            <td>Reads/writes a local portable JSON workspace (<code>.dropkeep/workspace.json</code> or <code>--workspace</code>) rather than reading Chrome's IndexedDB database directly. Round-trips with the web UI via Backup JSON Import/Export.</td>
+            <td>Node/<code>tsx</code> CLI supporting CRUD, search, version history/restore, folder trees/rename, multi-app import/export, <code>sync</code> localhost bridge, <code>schema</code> introspection, <code>--json</code> output, and retry-resilient Gemini AI commands.</td>
+            <td>Reads/writes a local portable JSON workspace (<code>.dropkeep/workspace.json</code> or <code>--workspace</code>) and syncs with the web UI via localhost bridge (<code>/api/bridge/workspace</code>) or Backup JSON Import/Export.</td>
           </tr>
           <tr>
-            <td><strong>Automated Testing</strong><br/><code>package.json</code></td>
-            <td><code>npm run lint</code> runs <code>tsc --noEmit</code>; <code>npm run build</code> executes Vite + <code>vite-plugin-pwa</code> bundling.</td>
-            <td>No Jest/Vitest/Playwright test runner is configured in <code>package.json</code>; verification consists of TypeScript checking, Vite PWA compilation, and CLI smoke tests.</td>
+            <td><strong>Automated Testing</strong><br/><code>package.json</code> · <code>tests/</code></td>
+            <td><code>npm test</code> runs Vitest unit and CLI integration tests; <code>npm run lint</code> runs <code>tsc --noEmit</code>; <code>npm run build</code> executes Vite + <code>vite-plugin-pwa</code> bundling.</td>
+            <td>Automated test suite uses deterministic fixtures for sync/crypto/parsers/CLI and skips live network calls without mocking user data.</td>
           </tr>
         </tbody>
       </table>
@@ -799,18 +799,24 @@
 dropkeep status [--json]
 dropkeep schema
 dropkeep list [--folder Work/Projects] [--tag ops] [--locked] [--query q] [--json]
+dropkeep search &lt;query&gt; [--semantic] [--json]
 dropkeep get &lt;id&gt; [--json]
 dropkeep add --title "Deploy" --content - --lock --auto-sort [--json]
 dropkeep update &lt;id&gt; --append "Follow-up" [--pin|--unpin] [--lock|--unlock] [--json]
+dropkeep move &lt;id&gt; &lt;Folder/Path&gt; [--json]
+dropkeep merge &lt;targetId&gt; &lt;sourceId...&gt; [--json]
 dropkeep history &lt;id&gt; [--json]
 dropkeep restore &lt;id&gt; [--version &lt;verId&gt;] [--json]
 dropkeep delete &lt;id&gt; [--permanent] [--json]
-dropkeep folders list|add|tree [Parent/Child] [--json]
+dropkeep folders list|add|tree|rename [Old/Path] [New/Path] [--json]
 dropkeep import ./Takeout.zip --format keep [--json]
 dropkeep export ./backup.json [--json]
+dropkeep embed [--json]
 dropkeep format &lt;id&gt; [--apply] [--json]
 dropkeep classify &lt;id&gt; [--apply] [--json]
-dropkeep organize [--apply] [--json]</pre>
+dropkeep organize [--apply] [--json]
+dropkeep sync [--bridge &lt;url&gt;] [--direction both|push|pull] [--json]
+npm test</pre>
           </div>
           <div>
             <strong style="font-size:12.5px;">Agent Exit Codes &amp; Conventions</strong>
@@ -819,8 +825,9 @@ dropkeep organize [--apply] [--json]</pre>
               <tbody>
                 <tr><td class="mono">0</td><td class="mono">OK</td><td>Success; stdout contains formatted JSON when <code>--json</code> is set.</td></tr>
                 <tr><td class="mono">1</td><td class="mono">CLI_ERROR / NOT_FOUND</td><td>Invalid arguments, missing file path, or unknown note ID.</td></tr>
-                <tr><td class="mono">2</td><td class="mono">MISSING_GEMINI_API_KEY</td><td>AI command (<code>format</code>, <code>classify</code>, <code>organize</code>, <code>--auto-sort</code>) invoked without <code>GEMINI_API_KEY</code>.</td></tr>
-                <tr><td class="mono">3</td><td class="mono">LOCKED_NOTE_GUARDRAIL</td><td>Attempted <code>format</code> on a note with <code>isLocked: true</code>.</td></tr>
+                <tr><td class="mono">2</td><td class="mono">MISSING_GEMINI_API_KEY</td><td>AI command (<code>format</code>, <code>classify</code>, <code>organize</code>, <code>embed</code>, <code>--auto-sort</code>) invoked without <code>GEMINI_API_KEY</code>.</td></tr>
+                <tr><td class="mono">3</td><td class="mono">LOCKED_NOTE_GUARDRAIL</td><td>Attempted <code>format</code> or <code>merge</code> on a note with <code>isLocked: true</code>.</td></tr>
+                <tr><td class="mono">4</td><td class="mono">UNAVAILABLE / RESOURCE_EXHAUSTED</td><td>Upstream Gemini returned retryable 503/429 after automatic retries and model fallback.</td></tr>
               </tbody>
             </table>
           </div>
@@ -830,29 +837,31 @@ dropkeep organize [--apply] [--json]</pre>
       <div id="tab-sync" class="tab-pane">
         <div class="two-col">
           <div>
-            <strong style="font-size:12.5px;">IndexedDB Keys (<code>src/lib/storage.ts</code>)</strong>
+            <strong style="font-size:12.5px;">Partitioned IndexedDB Keys (<code>src/lib/storage.ts</code>)</strong>
             <table>
               <thead><tr><th>Key</th><th>Purpose</th></tr></thead>
               <tbody>
-                <tr><td class="mono">dropkeep-notes-v1</td><td>Array of <code>Note</code> objects including history and embeddings.</td></tr>
-                <tr><td class="mono">dropkeep-folders-v1</td><td>Array of <code>FolderItem</code> hierarchy records with tombstones.</td></tr>
-                <tr><td class="mono">dropkeep-settings-v1</td><td>User preferences (<code>autoSortOnCapture</code>, <code>folderSort</code>, <code>noteSort</code>, <code>theme</code>).</td></tr>
-                <tr><td class="mono">dropkeep-pending-share-target</td><td>Transient Web Share Target queue written by <code>src/sw.ts</code>.</td></tr>
-                <tr><td class="mono">dropkeep-blob:&lt;key&gt;</td><td>Binary attachment <code>Blob</code> storage synced lazily with Drive.</td></tr>
+                <tr><td class="mono">dk:notes-index-v2</td><td>Lightweight <code>NoteMeta</code> records sorted in the UI without loading heavy fields.</td></tr>
+                <tr><td class="mono">dk:note-history:&lt;id&gt;</td><td>Per-note version snapshots loaded on demand when inspecting history or diffs.</td></tr>
+                <tr><td class="mono">dk:note-emb:&lt;id&gt;</td><td>Per-note 768-dim L2-normalized embedding vector &amp; text hash (also synced to companion <code>dropkeep-embeddings.json</code>).</td></tr>
+                <tr><td class="mono">dk:folders-v2 / dk:settings-v2</td><td><code>FolderItem</code> tree records, user settings, Sacred Vault salt/verifier, and <code>driveHeadRevisionId</code>.</td></tr>
+                <tr><td class="mono">dk:purged-ids-v2 / dk:outbox-v2</td><td>90-day hard-delete tombstone map &amp; exponential-backoff Drive sync/delete retry outbox.</td></tr>
+                <tr><td class="mono">dropkeep-pending-share-target / dropkeep-blob:&lt;key&gt;</td><td>Web Share Target queue (<code>src/sw.ts</code>) and binary attachment <code>Blob</code> storage.</td></tr>
               </tbody>
             </table>
           </div>
           <div>
             <strong style="font-size:12.5px;">Edge &amp; Express Proxy Topology</strong>
             <pre class="code-block">Client (src/lib/ai.ts)
-  ├── Local Dev / Node:  server.ts (/api/gemini/format|classify-folder|organize|embed)
+  ├── Local Dev / Node:  server.ts (/api/auth/session, /api/gemini/*, /api/bridge/*)
   ├── Vercel Edge:       api/gemini.ts + vercel.json rewrite
   └── Cloudflare Pages:  functions/api/gemini/[[path]].ts
 
 Security Checks:
-  • Optional DROPKEEP_ACCESS_PIN verified via constant-time compare
-  • Upstream allowlist: ONLY gemini-3.8-flash:generateContent
-                        and gemini-embedding-001:embedContent
+  • Optional DROPKEEP_ACCESS_PIN exchanged for HttpOnly/Partitioned HMAC cookie (/api/auth/session)
+  • CSRF Same-Origin / X-Requested-With guard + sliding-window rate limits + jitter backoff
+  • Upstream allowlist: gemini-4-hydrogen / gemini-3.1-flash-lite / gemini-3.8-flash (:generateContent)
+                        &amp; gemini-embedding-001 / gemini-embedding-2 (:embedContent, :batchEmbedContents)
   • Client never receives GEMINI_API_KEY</pre>
           </div>
         </div>

@@ -7,10 +7,19 @@ export interface Attachment {
   size: number;
   localBlobKey?: string;
   driveFileId?: string;
+  extractedText?: string;
+  caption?: string;
+  isEncrypted?: boolean;
   createdAt: number;
 }
 
-export type VersionReason = 'manual' | 'merge' | 'ai-format' | 'smart-organize' | 'restore';
+export type VersionReason =
+  | 'manual'
+  | 'merge'
+  | 'ai-format'
+  | 'ai-clean'
+  | 'smart-organize'
+  | 'restore';
 
 export interface NoteVersion {
   id: string;
@@ -18,6 +27,13 @@ export interface NoteVersion {
   content: string;
   timestamp: number;
   reason: VersionReason;
+}
+
+export interface EncryptedPayload {
+  version: 1;
+  iv: string;
+  salt: string;
+  ciphertext: string;
 }
 
 export interface Note {
@@ -30,12 +46,16 @@ export interface Note {
   isPinned: boolean;
   isArchived: boolean;
   isLocked: boolean;
+  isEncrypted?: boolean;
+  encryptedPayload?: EncryptedPayload;
   attachments: Attachment[];
   relatedNoteIds: string[];
   history: NoteVersion[];
   embedding?: number[];
   embeddingTextHash?: string;
   takeoutSourceHash?: string;
+  dueAt?: number | null;
+  remindedAt?: number;
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
@@ -59,6 +79,34 @@ export interface AppSettings {
   customGisClientId: string;
   theme: 'light' | 'dark' | 'system';
   lastSyncedAt?: number;
+  lastSyncedSnapshotHash?: string;
+  vaultSalt?: string;
+  vaultVerifier?: EncryptedPayload;
+}
+
+export interface AiClarificationOption {
+  id: string;
+  label: string;
+  action: 'keep' | 'apply_change' | 'delete';
+  replacementText?: string;
+}
+
+export interface AiClarificationQuestion {
+  id: string;
+  kind: 'delete' | 'change' | 'merge';
+  targetSnippet: string;
+  question: string;
+  reason: string;
+  options: AiClarificationOption[];
+  recommendedOptionId?: string;
+}
+
+export interface AiSuggestedAddition {
+  id: string;
+  category: 'missing-detail' | 'next-step' | 'reference' | 'checklist' | 'warning';
+  title: string;
+  contentToAdd: string;
+  reason: string;
 }
 
 export interface FormatNoteResult {
@@ -67,6 +115,32 @@ export interface FormatNoteResult {
   suggestedFolder: string;
   suggestedTags: string[];
   summary: string;
+  clarificationQuestions?: AiClarificationQuestion[];
+  suggestedAdditions?: AiSuggestedAddition[];
+}
+
+export interface AutoCleanProposal {
+  noteId: string;
+  originalTitle: string;
+  originalContent: string;
+  originalFolder: string;
+  originalTags: string[];
+  cleanedTitle: string;
+  cleanedContent: string;
+  suggestedFolder: string;
+  suggestedTags: string[];
+  summary: string;
+  clarificationQuestions: AiClarificationQuestion[];
+  suggestedAdditions: AiSuggestedAddition[];
+}
+
+export interface AutoCleanResolution {
+  noteId: string;
+  applyClean: boolean;
+  finalTitle: string;
+  finalContent: string;
+  finalFolder: string;
+  finalTags: string[];
 }
 
 export interface FolderMoveProposal {
@@ -116,4 +190,79 @@ export interface ShareTargetPayload {
     data: ArrayBuffer;
   }>;
   receivedAt: number;
+}
+
+export interface SyncConflictRecord {
+  id: string;
+  noteId: string;
+  noteTitle: string;
+  winnerSide?: 'local' | 'remote';
+  winnerUpdatedAt: number;
+  winnerContent?: string;
+  winnerFolder?: string;
+  winnerTags?: string[];
+  loserUpdatedAt: number;
+  loserTitle?: string;
+  loserContent?: string;
+  loserFolder?: string;
+  loserTags?: string[];
+  loserContentPreview: string;
+  detectedAt: number;
+  resolved?: boolean;
+}
+
+export interface SyncOutboxItem {
+  id: string;
+  type: 'sync-workspace' | 'delete-drive-file' | 'upload-attachment';
+  driveFileId?: string;
+  noteId?: string;
+  attachmentId?: string;
+  blobKey?: string;
+  fileName?: string;
+  attempts: number;
+  nextRetryAt: number;
+  lastError?: string;
+  createdAt: number;
+}
+
+export interface OfflineAiTask {
+  id: string;
+  kind: 'auto-sort' | 'embed' | 'ocr';
+  noteId: string;
+  attachmentId?: string;
+  createdAt: number;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface StorageDiagnostics {
+  quotaBytes: number | null;
+  usageBytes: number | null;
+  noteCount: number;
+  blobCount: number;
+  orphanBlobKeys: string[];
+  expiredTombstoneCount: number;
+}
+
+export interface VaultRecoveryBundle {
+  app: 'DropKeep';
+  version: 1;
+  createdAt: string;
+  recoveryKeyHint: string;
+  vaultSalt: string;
+  wrappedPassphrase: EncryptedPayload;
+}
+
+export interface BackfillCheckpoint {
+  done: number;
+  total: number;
+  lastNoteId?: string;
+  updatedAt: number;
+}
+
+export interface AttachmentExtractionResult {
+  extractedText: string;
+  caption: string;
+  suggestedTags: string[];
+  suggestedFolder: string;
 }

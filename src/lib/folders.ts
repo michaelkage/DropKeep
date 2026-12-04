@@ -89,6 +89,72 @@ export function ensureFolderHierarchy(
   return additions.length > 0 ? [...existingFolders, ...additions] : existingFolders;
 }
 
+export function renameFolderHierarchy(params: {
+  oldPath: string;
+  newPath: string;
+  folders: FolderItem[];
+  notes: Note[];
+}): { folders: FolderItem[]; notes: Note[]; renamedPath: string; movedNotesCount: number } {
+  const oldNorm = normalizeFolderPath(params.oldPath);
+  const newNorm = normalizeFolderPath(params.newPath);
+
+  if (oldNorm === 'Inbox' || oldNorm === newNorm || isFolderOrDescendant(newNorm, oldNorm)) {
+    return {
+      folders: params.folders,
+      notes: params.notes,
+      renamedPath: oldNorm,
+      movedNotesCount: 0,
+    };
+  }
+
+  const now = Date.now();
+  const remapPath = (p: string): string => {
+    const norm = normalizeFolderPath(p);
+    if (norm === oldNorm) return newNorm;
+    if (norm.startsWith(`${oldNorm}/`)) {
+      return normalizeFolderPath(`${newNorm}${norm.slice(oldNorm.length)}`);
+    }
+    return norm;
+  };
+
+  let movedNotesCount = 0;
+  const updatedNotes = params.notes.map((n) => {
+    const cur = normalizeFolderPath(n.folder || 'Inbox');
+    if (isFolderOrDescendant(cur, oldNorm)) {
+      movedNotesCount += 1;
+      return { ...n, folder: remapPath(cur), updatedAt: now };
+    }
+    return n;
+  });
+
+  const remappedFolders = params.folders.map((f) => {
+    const cur = normalizeFolderPath(f.name);
+    if (!f.deletedAt && isFolderOrDescendant(cur, oldNorm)) {
+      return { ...f, name: remapPath(cur), updatedAt: now };
+    }
+    return f;
+  });
+
+  // Deduplicate folders by lowercase normalized path after rename
+  const dedupedMap = new Map<string, FolderItem>();
+  for (const f of remappedFolders) {
+    const key = normalizeFolderPath(f.name).toLowerCase();
+    const existing = dedupedMap.get(key);
+    if (!existing || f.updatedAt > existing.updatedAt) {
+      dedupedMap.set(key, f);
+    }
+  }
+
+  const finalFolders = ensureFolderHierarchy([newNorm], Array.from(dedupedMap.values()));
+
+  return {
+    folders: finalFolders,
+    notes: updatedNotes,
+    renamedPath: newNorm,
+    movedNotesCount,
+  };
+}
+
 export function buildFolderTree(
   folders: FolderItem[],
   activeNotes: Note[],

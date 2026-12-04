@@ -6,40 +6,34 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { handleGeminiRequest } from './src/server/geminiHandlers';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const ALLOWED_PROXY_ENDPOINTS = new Set([
-  'gemini-3.8-flash:generateContent',
-  'gemini-embedding-001:embedContent',
-]);
+const SESSION_COOKIE_NAME = 'dropkeep_session';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_SECRET =
+  process.env.DROPKEEP_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
+// Sliding-window per-IP rate limiter
+const rateBuckets = new Map<string, number[]>();
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 90;
 
-function l2Normalize(vec: number[]): number[] {
-  let sumSq = 0;
-  for (let i = 0; i < vec.length; i++) {
-    sumSq += vec[i] * vec[i];
+function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
+  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const prev = rateBuckets.get(key) || [];
+  const active = prev.filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (active.length >= RATE_MAX_REQUESTS) {
+    res.status(429).json({ error: 'Rate limit exceeded. Please retry shortly.' });
+    return;
   }
-  const norm = Math.sqrt(sumSq);
-  if (norm === 0) return vec;
-  return vec.map((v) => v / norm);
+  active.push(now);
+  rateBuckets.set(key, active);
+  next();
 }
 
 function timingSafeMatch(a: string, b: string): boolean {
@@ -49,12 +43,69 @@ function timingSafeMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function signSessionToken(expiresAt: number): string {
+  const payload = String(expiresAt);
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string | undefined): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [expStr, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Date.now() > exp) return false;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(expStr).digest('hex');
+  return timingSafeMatch(sig, expectedSig);
+}
+
+function isOriginOrCustomHeaderValid(req: Request): boolean {
+  if (req.header('x-requested-with')) return true;
+  const origin = req.header('origin');
+  const host = req.header('x-forwarded-host') || req.header('host');
+  if (!origin || !host) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 function verifyPinMiddleware(req: Request, res: Response, next: NextFunction) {
   const expectedPin = process.env.DROPKEEP_ACCESS_PIN?.trim();
   if (!expectedPin) {
     next();
     return;
   }
+
+  const cookies = parseCookies(req.header('cookie'));
+  if (verifySessionToken(cookies[SESSION_COOKIE_NAME])) {
+    if (
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      !isOriginOrCustomHeaderValid(req)
+    ) {
+      res.status(403).json({ error: 'Cross-origin session mutation blocked.' });
+      return;
+    }
+    next();
+    return;
+  }
+
   const headerPin = req.header('x-dropkeep-pin') || '';
   const authHeader = req.header('authorization') || '';
   const bearerPin = authHeader.toLowerCase().startsWith('bearer ')
@@ -69,364 +120,231 @@ function verifyPinMiddleware(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+function setSessionCookie(res: Response, value: string, maxAgeSec: number) {
+  const encoded = encodeURIComponent(value);
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+// Localhost/CLI Workspace Bridge storage path strictly pinned under workspace root
+const BRIDGE_DIR = path.resolve(__dirname, '.dropkeep');
+const BRIDGE_FILE = path.resolve(BRIDGE_DIR, 'workspace.json');
+const sseClients = new Set<Response>();
+let selfWriteIgnoreUntil = 0;
+
+function broadcastBridgeEvent(event: string, data: unknown) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function startBridgeFileWatcher() {
+  try {
+    if (!fs.existsSync(BRIDGE_DIR)) {
+      fs.mkdirSync(BRIDGE_DIR, { recursive: true });
+    }
+    let debounceTimer: NodeJS.Timeout | null = null;
+    fs.watch(BRIDGE_DIR, (_eventType, filename) => {
+      if (filename && filename !== 'workspace.json') return;
+      if (Date.now() < selfWriteIgnoreUntil) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (Date.now() < selfWriteIgnoreUntil) return;
+        try {
+          if (!fs.existsSync(BRIDGE_FILE)) return;
+          const parsed = JSON.parse(fs.readFileSync(BRIDGE_FILE, 'utf8')) as {
+            exportedAt?: string;
+            notes?: unknown[];
+          };
+          broadcastBridgeEvent('workspace-updated', {
+            exportedAt: parsed.exportedAt || new Date().toISOString(),
+            count: Array.isArray(parsed.notes) ? parsed.notes.length : 0,
+            source: 'cli-watch',
+          });
+        } catch {
+          // Ignore partial atomic write noise
+        }
+      }, 220);
+    });
+  } catch (err) {
+    console.warn('Bridge watcher disabled:', err instanceof Error ? err.message : err);
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '12mb' }));
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
+    const cookies = parseCookies(req.header('cookie'));
+    const pinRequired = Boolean(process.env.DROPKEEP_ACCESS_PIN?.trim());
     res.json({
       ok: true,
-      pinRequired: Boolean(process.env.DROPKEEP_ACCESS_PIN?.trim()),
+      pinRequired,
+      sessionValid: !pinRequired || verifySessionToken(cookies[SESSION_COOKIE_NAME]),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     });
   });
 
-  app.post('/api/gemini/format', verifyPinMiddleware, async (req, res) => {
+  app.post('/api/auth/session', rateLimitMiddleware, (req, res) => {
+    const expectedPin = process.env.DROPKEEP_ACCESS_PIN?.trim();
+    if (!expectedPin) {
+      res.json({ ok: true, pinRequired: false });
+      return;
+    }
+    const provided = String(req.body?.pin || '');
+    if (!provided || !timingSafeMatch(provided, expectedPin)) {
+      res.status(401).json({ error: 'Invalid DropKeep access PIN.' });
+      return;
+    }
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+    setSessionCookie(res, signSessionToken(expiresAt), Math.floor(SESSION_TTL_MS / 1000));
+    res.json({ ok: true, pinRequired: true, expiresAt });
+  });
+
+  app.delete('/api/auth/session', (_req, res) => {
+    setSessionCookie(res, '', 0);
+    res.json({ ok: true });
+  });
+
+  // Unified Gemini HTTP handlers shared with Vercel Edge & Cloudflare Pages Functions
+  app.all('/api/gemini/*', rateLimitMiddleware, verifyPinMiddleware, async (req, res) => {
     try {
-      const { title, content, folder, tags, isLocked, existingFolders } = req.body || {};
-
-      if (isLocked === true) {
-        res.status(400).json({ error: 'Cannot run AI formatting on an Exact Text Locked note.' });
-        return;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v);
+        else if (Array.isArray(v)) headers.set(k, v.join(', '));
       }
-
-      if (typeof content !== 'string' || !content.trim()) {
-        res.status(400).json({ error: 'Note content is required.' });
-        return;
-      }
-
-      const ai = getAiClient();
-      const folderList = Array.isArray(existingFolders) ? existingFolders.join(', ') : 'Inbox';
-
-      const prompt = [
-        'Reorganize and clean up this personal note into crisp, structured Markdown.',
-        'STRICT RULES:',
-        '1. Preserve 100% of factual details: URLs, numbers, commands, code snippets, names, dates, prices, and caveats.',
-        '2. Use clean Markdown: ## section headings where helpful, bullet lists, and - [ ] checkboxes for actionable tasks or shopping/todo items.',
-        '3. Do not invent facts or drop any detail from the original text.',
-        `4. Prefer an existing folder or subfolder from [${folderList}] if appropriate, or suggest a concise hierarchical path like "Parent/Subfolder" (max 2 levels) using title case.`,
-        '',
-        `Current title: ${typeof title === 'string' ? title : ''}`,
-        `Current folder: ${typeof folder === 'string' ? folder : 'Inbox'}`,
-        `Current tags: ${Array.isArray(tags) ? tags.join(', ') : ''}`,
-        '',
-        'Original note content:',
-        content,
-      ].join('\n');
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are DropKeep, a meticulous personal knowledge organizer. Return valid JSON matching the schema.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: {
-                type: Type.STRING,
-                description: 'Concise descriptive title for the note.',
-              },
-              formattedContent: {
-                type: Type.STRING,
-                description: 'Clean Markdown preserving 100% of factual details.',
-              },
-              suggestedFolder: {
-                type: Type.STRING,
-                description: 'Best folder or subfolder path (e.g. Work/Projects) for this note.',
-              },
-              suggestedTags: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Up to 4 short lowercase topic tags.',
-              },
-              summary: {
-                type: Type.STRING,
-                description: 'One-sentence summary of what was organized.',
-              },
-            },
-            required: ['title', 'formattedContent', 'suggestedFolder', 'suggestedTags', 'summary'],
-          },
-        },
+      const url = `http://localhost:${PORT}${req.originalUrl}`;
+      const webReq = new Request(url, {
+        method: req.method,
+        headers,
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : JSON.stringify(req.body ?? {}),
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
-      res.json(parsed);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to format note with Gemini.';
-      console.error('Format error:', err);
-      res.status(500).json({ error: message });
+      const webRes = await handleGeminiRequest(webReq, {
+        apiKey: process.env.GEMINI_API_KEY,
+        accessPin: process.env.DROPKEEP_ACCESS_PIN,
+        preferredTextModel: process.env.GEMINI_TEXT_MODEL,
+        skipPinCheck: true,
+      });
+
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const text = await webRes.text();
+      res.status(webRes.status).send(text);
+    } catch (err) {
+      console.error('Gemini gateway error:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error' });
     }
   });
 
-  app.post('/api/gemini/classify-folder', verifyPinMiddleware, async (req, res) => {
+  // CLI <-> Browser Localhost Workspace Bridge
+  app.get('/api/bridge/workspace', verifyPinMiddleware, (_req, res) => {
     try {
-      const { title, content, tags, existingFolders } = req.body || {};
-      if (typeof content !== 'string' && typeof title !== 'string') {
-        res.status(400).json({ error: 'Note title or content is required.' });
+      if (!fs.existsSync(BRIDGE_FILE)) {
+        res.json({ ok: true, exists: false, workspace: null });
         return;
       }
-
-      const ai = getAiClient();
-      const folderList = Array.isArray(existingFolders) ? existingFolders.join(', ') : 'Inbox';
-
-      const prompt = [
-        'Classify this personal note into the best folder or subfolder path.',
-        'RULES:',
-        `1. Reuse an existing folder/subfolder from [${folderList}] whenever it fits well.`,
-        '2. If a dedicated subfolder makes the hierarchy noticeably clearer, suggest a clean 2-level path like "Work/Engineering", "Personal/Health", or "Reference/Snippets" (avoid placing everything in Inbox).',
-        '3. Return up to 3 concise lowercase topic tags and an optional short title ONLY if the current title is empty.',
-        '4. Never rewrite or modify the note text itself.',
-        '',
-        `Current title: ${typeof title === 'string' ? title : ''}`,
-        `Current tags: ${Array.isArray(tags) ? tags.join(', ') : ''}`,
-        `Note text:\n${String(content || '').slice(0, 2000)}`,
-      ].join('\n');
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are DropKeep auto-folder router. Return valid JSON matching the schema.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              suggestedFolder: {
-                type: Type.STRING,
-                description: 'Folder or subfolder path (e.g. Work/Projects).',
-              },
-              suggestedTags: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Up to 3 short lowercase tags.',
-              },
-              suggestedTitle: {
-                type: Type.STRING,
-                description: 'Concise title if original title is blank, otherwise empty string.',
-              },
-              reason: {
-                type: Type.STRING,
-                description: 'Brief explanation for folder assignment.',
-              },
-            },
-            required: ['suggestedFolder', 'suggestedTags', 'suggestedTitle', 'reason'],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{}').trim());
-      res.json(parsed);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to classify folder.';
-      console.error('Classify folder error:', err);
-      res.status(500).json({ error: message });
+      const parsed = JSON.parse(fs.readFileSync(BRIDGE_FILE, 'utf8'));
+      res.json({ ok: true, exists: true, workspace: parsed });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bridge read failed.' });
     }
   });
 
-  app.post('/api/gemini/organize', verifyPinMiddleware, async (req, res) => {
+  app.post('/api/bridge/workspace', verifyPinMiddleware, (req, res) => {
     try {
-      const { notes, folders } = req.body || {};
-      if (!Array.isArray(notes) || notes.length === 0) {
-        res.status(400).json({ error: 'At least one active note is required.' });
+      const body = req.body;
+      if (!body || !Array.isArray(body.notes) || !Array.isArray(body.folders)) {
+        res.status(400).json({ error: 'Invalid workspace payload.' });
         return;
       }
-
-      const lockedIds = new Set<string>(
-        notes.filter((n: { isLocked?: boolean }) => Boolean(n.isLocked)).map((n: { id: string }) => n.id)
-      );
-
-      const digestNotes = notes.slice(0, 60).map((n: {
-        id: string;
-        title: string;
-        content: string;
-        folder: string;
-        tags: string[];
-        isLocked: boolean;
-      }) => ({
-        id: n.id,
-        title: n.title || 'Untitled',
-        folder: n.folder || 'Inbox',
-        tags: Array.isArray(n.tags) ? n.tags : [],
-        isLocked: Boolean(n.isLocked),
-        excerpt: String(n.content || '').slice(0, 600),
-      }));
-
-      const ai = getAiClient();
-      const prompt = [
-        'Analyze these active personal notes and propose clean workspace organization.',
-        'HARD RULES:',
-        '1. folderMoves: Suggest cleaner folder or hierarchical subfolder paths (e.g. "Work/API", "Personal/Travel") and tag assignments when genuinely better than current, especially moving unfiled notes out of Inbox.',
-        '2. mergeProposals: ONLY propose merging unlocked notes (isLocked === false) that are obvious duplicates or fragments of the exact same topic. NEVER include any note where isLocked === true in mergeProposals.',
-        '3. linkProposals: Propose complementary note pairs that should cross-link via relatedNoteIds.',
-        '4. Preserve 100% of factual details in any mergedContent preview.',
-        '',
-        `Existing folders: ${Array.isArray(folders) ? folders.join(', ') : 'Inbox'}`,
-        `Notes JSON: ${JSON.stringify(digestNotes)}`,
-      ].join('\n');
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are DropKeep Smart Organize. Return structured JSON proposals for user review. Never propose merging locked notes.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              folderMoves: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    noteId: { type: Type.STRING },
-                    suggestedFolder: { type: Type.STRING },
-                    suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    reason: { type: Type.STRING },
-                  },
-                  required: ['noteId', 'suggestedFolder', 'suggestedTags', 'reason'],
-                },
-              },
-              mergeProposals: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    targetNoteId: { type: Type.STRING },
-                    sourceNoteIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    mergedTitle: { type: Type.STRING },
-                    mergedContent: { type: Type.STRING },
-                    reason: { type: Type.STRING },
-                  },
-                  required: ['targetNoteId', 'sourceNoteIds', 'mergedTitle', 'mergedContent', 'reason'],
-                },
-              },
-              linkProposals: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    noteIdA: { type: Type.STRING },
-                    noteIdB: { type: Type.STRING },
-                    reason: { type: Type.STRING },
-                  },
-                  required: ['noteIdA', 'noteIdB', 'reason'],
-                },
-              },
-            },
-            required: ['folderMoves', 'mergeProposals', 'linkProposals'],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        folderMoves?: Array<{ noteId: string; suggestedFolder: string; suggestedTags: string[]; reason: string }>;
-        mergeProposals?: Array<{
-          targetNoteId: string;
-          sourceNoteIds: string[];
-          mergedTitle: string;
-          mergedContent: string;
-          reason: string;
-        }>;
-        linkProposals?: Array<{ noteIdA: string; noteIdB: string; reason: string }>;
+      if (!fs.existsSync(BRIDGE_DIR)) {
+        fs.mkdirSync(BRIDGE_DIR, { recursive: true });
+      }
+      const payload = {
+        app: 'DropKeep',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        folders: body.folders,
+        notes: body.notes,
+        purgedNoteIds: body.purgedNoteIds || {},
       };
-
-      const safeMerges = (parsed.mergeProposals || []).filter(
-        (m) =>
-          !lockedIds.has(m.targetNoteId) &&
-          Array.isArray(m.sourceNoteIds) &&
-          m.sourceNoteIds.length > 0 &&
-          m.sourceNoteIds.every((id) => !lockedIds.has(id) && id !== m.targetNoteId)
-      );
-
-      res.json({
-        folderMoves: parsed.folderMoves || [],
-        mergeProposals: safeMerges,
-        linkProposals: (parsed.linkProposals || []).filter((l) => l.noteIdA !== l.noteIdB),
+      selfWriteIgnoreUntil = Date.now() + 800;
+      fs.writeFileSync(BRIDGE_FILE, JSON.stringify(payload, null, 2), 'utf8');
+      broadcastBridgeEvent('workspace-updated', {
+        exportedAt: payload.exportedAt,
+        count: payload.notes.length,
+        source: 'browser-push',
       });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to plan smart organization.';
-      console.error('Organize error:', err);
-      res.status(500).json({ error: message });
+      res.json({ ok: true, exportedAt: payload.exportedAt, notes: payload.notes.length });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bridge write failed.' });
     }
   });
 
-  app.post('/api/gemini/embed', verifyPinMiddleware, async (req, res) => {
-    try {
-      const { text } = req.body || {};
-      if (typeof text !== 'string' || !text.trim()) {
-        res.status(400).json({ error: 'Text is required for embedding.' });
-        return;
-      }
-
-      const ai = getAiClient();
-      const result = await ai.models.embedContent({
-        model: 'gemini-embedding-001',
-        contents: text.slice(0, 8000),
-        config: {
-          outputDimensionality: 768,
-        },
-      });
-
-      const values = result.embeddings?.[0]?.values;
-      if (!values || values.length === 0) {
-        res.status(502).json({ error: 'Empty embedding returned from Gemini.' });
-        return;
-      }
-
-      res.json({ embedding: l2Normalize(values) });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to generate embedding.';
-      console.error('Embed error:', err);
-      res.status(500).json({ error: message });
-    }
+  app.get('/api/bridge/events', verifyPinMiddleware, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    sseClients.add(res);
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
   });
 
-  // Edge-compatible pass-through endpoint matching Vercel/Cloudflare proxy allowlist
-  app.post('/api/gemini/v1beta/models/:modelAction', verifyPinMiddleware, async (req, res) => {
-    try {
-      const modelAction = req.params.modelAction;
-      if (!ALLOWED_PROXY_ENDPOINTS.has(modelAction)) {
-        res.status(403).json({ error: 'Endpoint not permitted by DropKeep proxy allowlist.' });
-        return;
-      }
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
-        return;
-      }
-
-      const upstream = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelAction}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-            'User-Agent': 'aistudio-build',
-          },
-          body: JSON.stringify(req.body),
-        }
-      );
-
-      const text = await upstream.text();
-      res.status(upstream.status).type('application/json').send(text);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Upstream Gemini proxy error.';
-      res.status(502).json({ error: message });
-    }
-  });
+  startBridgeFileWatcher();
 
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'dropkeep-disable-hmr-ws',
+              enforce: 'post',
+              transform(code, id) {
+                if (id.replace(/\\/g, '/').endsWith('/vite/dist/client/client.mjs')) {
+                  return code
+                    .replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR WebSocket disabled via DISABLE_HMR */'
+                    )
+                    .replace(
+                      'setupForwardConsoleHandler(transport, forwardConsole);',
+                      '/* Console forwarding disabled via DISABLE_HMR */'
+                    )
+                    .replace(
+                      'else throw new SendBeforeConnectError("send was called before connect");',
+                      'else return;'
+                    )
+                    .replace(
+                      'else throw new SendBeforeConnectError("invoke was called before connect");',
+                      'else return;'
+                    );
+                }
+                return null;
+              },
+            },
+          ]
+        : [],
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: hmrDisabled ? false : { server: httpServer },
+        watch: hmrDisabled ? null : undefined,
       },
       appType: 'spa',
     });

@@ -2,8 +2,10 @@ import React, { useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  CalendarClock,
   Check,
   Copy,
+  KeyRound,
   Lock,
   LockOpen,
   Paperclip,
@@ -11,8 +13,8 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { Note, NoteColor } from '../types/note';
-import { formatRelativeTime } from '../lib/heuristics';
+import type { Attachment, Note, NoteColor } from '../types/note';
+import { formatDueAt, formatRelativeTime } from '../lib/heuristics';
 import { getChecklistStats } from '../lib/folders';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AttachmentItem } from './AttachmentPreview';
@@ -30,6 +32,11 @@ export const NOTE_COLOR_CLASSES: Record<NoteColor, string> = {
 interface NoteCardProps {
   note: Note;
   viewMode?: 'grid' | 'list';
+  isVaultLocked?: boolean;
+  onDecryptAttachmentBlob?: (attachment: Attachment) => Promise<Blob | undefined>;
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (noteId: string) => void;
   onOpen: (note: Note) => void;
   onTogglePin: (noteId: string) => void;
   onToggleLock: (noteId: string) => void;
@@ -46,6 +53,11 @@ interface NoteCardProps {
 export const NoteCard: React.FC<NoteCardProps> = ({
   note,
   viewMode = 'grid',
+  isVaultLocked = false,
+  onDecryptAttachmentBlob,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
   onOpen,
   onTogglePin,
   onToggleLock,
@@ -60,12 +72,14 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const isTrashed = Boolean(note.deletedAt);
+  const isCipherLocked = Boolean(note.isEncrypted && isVaultLocked);
   const cardColors = NOTE_COLOR_CLASSES[note.color || 'default'];
   const imageAttachments = (note.attachments || []).filter((a) => a.mimeType.startsWith('image/'));
-  const checklist = getChecklistStats(note.content);
+  const checklist = isCipherLocked ? { total: 0, done: 0 } : getChecklistStats(note.content);
 
   const handleCopyClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (isCipherLocked) return;
     onCopyNote?.(note);
     setCopied(true);
     setTimeout(() => setCopied(false), 1400);
@@ -73,31 +87,66 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
   return (
     <article
-      onClick={() => onOpen(note)}
+      draggable={!isTrashed}
+      onDragStart={(e) => {
+        if (isTrashed) return;
+        e.dataTransfer.setData('text/dropkeep-note-id', note.id);
+        e.dataTransfer.effectAllowed = 'move';
+      }}
+      onClick={() => {
+        if (selectionMode && onToggleSelect) {
+          onToggleSelect(note.id);
+        } else {
+          onOpen(note);
+        }
+      }}
       tabIndex={0}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onOpen(note);
+          if (selectionMode && onToggleSelect) onToggleSelect(note.id);
+          else onOpen(note);
         }
       }}
       className={`group relative flex flex-col justify-between rounded-2xl border cursor-pointer transition-colors hover:border-slate-300 dark:hover:border-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-        viewMode === 'list' ? 'p-3.5' : 'p-4'
-      } ${cardColors}`}
+        selected ? 'ring-2 ring-blue-600 border-blue-500 dark:border-blue-500' : ''
+      } ${viewMode === 'list' ? 'p-3.5' : 'p-4'} ${cardColors}`}
     >
       <div>
-        {/* Title & Pin row */}
+        {/* Title, Select Checkbox & Pin row */}
         <div className="flex items-start justify-between gap-2 mb-1.5">
-          <div className="min-w-0 flex-1">
-            {note.title ? (
-              <h3 className="font-display text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug break-words">
-                {note.title}
-              </h3>
-            ) : (
-              <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
-                Quick Note
-              </span>
+          <div className="min-w-0 flex-1 flex items-start gap-2">
+            {onToggleSelect && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSelect(note.id);
+                }}
+                aria-label={selected ? 'Deselect note' : 'Select note'}
+                className={`mt-0.5 w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-opacity ${
+                  selected
+                    ? 'bg-blue-600 border-blue-600 text-white opacity-100'
+                    : selectionMode
+                    ? 'border-slate-400 dark:border-slate-600 opacity-100'
+                    : 'border-slate-300 dark:border-slate-600 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                }`}
+              >
+                {selected && <Check className="w-3.5 h-3.5" />}
+              </button>
             )}
+
+            <div className="min-w-0 flex-1">
+              {note.title ? (
+                <h3 className="font-display text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug break-words">
+                  {note.title}
+                </h3>
+              ) : (
+                <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
+                  Quick Note
+                </span>
+              )}
+            </div>
           </div>
 
           {!isTrashed && (
@@ -108,7 +157,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 onTogglePin(note.id);
               }}
               aria-label={note.isPinned ? 'Unpin note' : 'Pin note'}
-              className={`min-w-[36px] min-h-[36px] -mr-1.5 -mt-1.5 flex items-center justify-center rounded-lg transition-opacity ${
+              className={`min-w-[34px] min-h-[34px] -mr-1.5 -mt-1.5 flex items-center justify-center rounded-lg transition-opacity ${
                 note.isPinned
                   ? 'text-blue-600 dark:text-blue-400 opacity-100'
                   : 'text-slate-400 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:text-slate-700 dark:hover:text-slate-200'
@@ -121,34 +170,52 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
         {note.isLocked && (
           <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            <span>Exact Text Locked</span>
+            {isCipherLocked ? (
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>
+              {isCipherLocked ? 'Encrypted Sacred Vault' : 'Exact Text Locked'}
+            </span>
           </div>
         )}
 
-        {imageAttachments.length > 0 && (
+        {!isCipherLocked && imageAttachments.length > 0 && (
           <div className="mb-2.5 flex gap-2 overflow-x-auto pb-1">
             {imageAttachments.slice(0, 3).map((att) => (
-              <AttachmentItem key={att.id} attachment={att} compact />
+              <AttachmentItem
+                key={att.id}
+                attachment={att}
+                compact
+                isVaultLocked={isVaultLocked}
+                onDecryptBlob={onDecryptAttachmentBlob}
+              />
             ))}
           </div>
         )}
 
-        {note.content && (
-          <div className={viewMode === 'list' ? 'max-h-24 overflow-hidden' : 'max-h-56 overflow-hidden'}>
-            {note.isLocked ? (
-              <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-                {note.content.slice(0, viewMode === 'list' ? 240 : 420)}
-                {note.content.length > (viewMode === 'list' ? 240 : 420) ? '…' : ''}
-              </pre>
-            ) : (
-              <MarkdownChecklistView
-                content={note.content}
-                compact
-                onToggleCheckbox={(lineIdx) => onToggleCheckbox(note.id, lineIdx)}
-              />
-            )}
+        {isCipherLocked ? (
+          <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/20 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+            Encrypted with AES-GCM. Open note or unlock Vault in Settings to view.
           </div>
+        ) : (
+          note.content && (
+            <div className={viewMode === 'list' ? 'max-h-24 overflow-hidden' : 'max-h-56 overflow-hidden'}>
+              {note.isLocked ? (
+                <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                  {note.content.slice(0, viewMode === 'list' ? 240 : 420)}
+                  {note.content.length > (viewMode === 'list' ? 240 : 420) ? '…' : ''}
+                </pre>
+              ) : (
+                <MarkdownChecklistView
+                  content={note.content}
+                  compact
+                  onToggleCheckbox={(lineIdx) => onToggleCheckbox(note.id, lineIdx)}
+                />
+              )}
+            </div>
+          )
         )}
       </div>
 
@@ -202,6 +269,21 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               </span>
             </>
           )}
+          {typeof note.dueAt === 'number' && Number.isFinite(note.dueAt) && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span
+                className={`inline-flex items-center gap-1 tabular-nums font-medium ${
+                  note.dueAt < Date.now()
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-blue-600 dark:text-blue-400'
+                }`}
+              >
+                <CalendarClock className="w-3 h-3" />
+                {formatDueAt(note.dueAt).label}
+              </span>
+            </>
+          )}
           <span aria-hidden="true">·</span>
           <span className="tabular-nums whitespace-nowrap">{formatRelativeTime(note.updatedAt)}</span>
         </div>
@@ -231,7 +313,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             </>
           ) : (
             <>
-              {onCopyNote && (
+              {onCopyNote && !isCipherLocked && (
                 <button
                   type="button"
                   onClick={handleCopyClick}
@@ -247,9 +329,10 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               )}
               <button
                 type="button"
+                disabled={isCipherLocked}
                 onClick={() => onToggleLock(note.id)}
                 title={note.isLocked ? 'Unlock formatting' : 'Lock exact formatting'}
-                className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors ${
+                className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors disabled:opacity-40 ${
                   note.isLocked
                     ? 'text-amber-600 dark:text-amber-400 hover:bg-amber-100/70 dark:hover:bg-amber-950/50'
                     : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800'

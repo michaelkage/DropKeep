@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarClock,
   FileUp,
   Link2,
   Lock,
@@ -11,7 +12,13 @@ import {
   X,
 } from 'lucide-react';
 import type { DuplicateMatch, FolderItem, Note } from '../types/note';
-import { extractUrls, formatBytes, looksLikeSacredContent } from '../lib/heuristics';
+import {
+  extractDueDateFromText,
+  extractUrls,
+  formatBytes,
+  formatDueAt,
+  looksLikeSacredContent,
+} from '../lib/heuristics';
 import { findTier1Duplicate, findTier2SemanticDuplicate } from '../lib/duplicateDetector';
 import { generateEmbedding } from '../lib/ai';
 
@@ -23,6 +30,12 @@ export interface DraftAttachment {
 
 export const AUTO_FOLDER_VALUE = '__AUTO__';
 
+function toLocalDateTimeValue(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 interface QuickCaptureBarProps {
   notes: Note[];
   folders: FolderItem[];
@@ -30,6 +43,8 @@ interface QuickCaptureBarProps {
   autoSortOnCapture: boolean;
   proxyPin?: string;
   focusSignal?: number;
+  vaultActive?: boolean;
+  miniMode?: boolean;
   sharedDraft: {
     title: string;
     content: string;
@@ -43,6 +58,7 @@ interface QuickCaptureBarProps {
     autoSort: boolean;
     isPinned: boolean;
     isLocked: boolean;
+    dueAt?: number | null;
     files: File[];
   }) => Promise<void>;
   onMergeIntoNote: (
@@ -58,11 +74,13 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
   autoSortOnCapture,
   proxyPin,
   focusSignal,
+  vaultActive = false,
+  miniMode = false,
   sharedDraft,
   onCreateNote,
   onMergeIntoNote,
 }) => {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(miniMode);
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [folder, setFolder] = useState(
@@ -71,6 +89,9 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
   const [isPinned, setIsPinned] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
   const [userToggledLock, setUserToggledLock] = useState(false);
+  const [manualDueAt, setManualDueAt] = useState<number | null>(null);
+  const [dueClearedManually, setDueClearedManually] = useState(false);
+  const [showDatePicker, setShowDatePicker] = useState(false);
   const [draftFiles, setDraftFiles] = useState<DraftAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -80,6 +101,13 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (miniMode) {
+      setExpanded(true);
+      setTimeout(() => textareaRef.current?.focus(), 40);
+    }
+  }, [miniMode]);
 
   useEffect(() => {
     if (activeFolderFilter && activeFolderFilter !== 'ALL') {
@@ -132,6 +160,18 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
 
   const sacredCheck = useMemo(() => looksLikeSacredContent(content), [content]);
   const detectedUrls = useMemo(() => extractUrls(`${title}\n${content}`), [title, content]);
+
+  const autoDetectedDue = useMemo(
+    () => extractDueDateFromText(`${title}\n${content}`),
+    [title, content]
+  );
+
+  const effectiveDueAt =
+    manualDueAt !== null
+      ? manualDueAt
+      : !dueClearedManually && autoDetectedDue
+      ? autoDetectedDue.dueAt
+      : null;
 
   const tier1Match = useMemo(() => {
     return findTier1Duplicate(title, content, notes, dismissedIds);
@@ -201,9 +241,12 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
     setIsPinned(false);
     setIsLocked(false);
     setUserToggledLock(false);
+    setManualDueAt(null);
+    setDueClearedManually(false);
+    setShowDatePicker(false);
     setDismissedIds(new Set());
     setSemanticMatch(null);
-    setExpanded(false);
+    if (!miniMode) setExpanded(false);
     setFolder(
       activeFolderFilter && activeFolderFilter !== 'ALL'
         ? activeFolderFilter
@@ -225,6 +268,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
         autoSort,
         isPinned,
         isLocked,
+        dueAt: effectiveDueAt,
         files: draftFiles.map((d) => d.file),
       });
       resetDraft();
@@ -272,7 +316,10 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
   };
 
   return (
-    <section aria-label="Quick capture inbox" className="w-full max-w-3xl mx-auto">
+    <section
+      aria-label="Quick capture inbox"
+      className={miniMode ? 'w-full' : 'w-full max-w-3xl mx-auto'}
+    >
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -314,13 +361,16 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
         <div className="px-4 py-3">
           <textarea
             ref={textareaRef}
-            rows={expanded ? 2 : 1}
+            rows={miniMode ? 4 : expanded ? 2 : 1}
             value={content}
             onFocus={() => setExpanded(true)}
-            onChange={(e) => setContent(e.target.value)}
+            onChange={(e) => {
+              setContent(e.target.value);
+              if (dueClearedManually && !e.target.value) setDueClearedManually(false);
+            }}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder="Drop a thought, URL, code snippet, or paste a file (press C to focus)..."
+            placeholder="Drop a thought, URL, code snippet, date ('tomorrow at 2pm'), or paste a file (press C)..."
             className={`w-full resize-none bg-transparent text-sm leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none ${
               isLocked ? 'font-mono text-[13px]' : ''
             }`}
@@ -338,6 +388,56 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
                 className="font-medium text-amber-800 dark:text-amber-300 underline hover:no-underline whitespace-nowrap shrink-0"
               >
                 Enable Lock Formatting
+              </button>
+            </div>
+          )}
+
+          {effectiveDueAt !== null && expanded && (
+            <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 px-2.5 py-1 text-xs text-blue-800 dark:text-blue-200">
+              <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+              <span>Reminder: {formatDueAt(effectiveDueAt).label}</span>
+              <button
+                type="button"
+                aria-label="Clear reminder"
+                onClick={() => {
+                  setManualDueAt(null);
+                  setDueClearedManually(true);
+                  setShowDatePicker(false);
+                }}
+                className="p-0.5 text-blue-600 hover:text-rose-600 dark:text-blue-300"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {showDatePicker && expanded && (
+            <div className="mt-2 flex items-center gap-2">
+              <input
+                type="datetime-local"
+                aria-label="Set reminder date and time"
+                value={effectiveDueAt ? toLocalDateTimeValue(effectiveDueAt) : ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) {
+                    setManualDueAt(null);
+                    setDueClearedManually(true);
+                  } else {
+                    const ms = new Date(val).getTime();
+                    if (Number.isFinite(ms)) {
+                      setManualDueAt(ms);
+                      setDueClearedManually(false);
+                    }
+                  }
+                }}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-xs text-slate-800 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={() => setShowDatePicker(false)}
+                className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+              >
+                Done
               </button>
             </div>
           )}
@@ -414,6 +514,21 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
 
               <button
                 type="button"
+                onClick={() => setShowDatePicker((s) => !s)}
+                aria-pressed={showDatePicker || effectiveDueAt !== null}
+                title="Schedule reminder"
+                className={`min-h-[40px] px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  effectiveDueAt !== null
+                    ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <CalendarClock className="w-3.5 h-3.5" />
+                Remind
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setIsLocked((l) => !l);
                   setUserToggledLock(true);
@@ -426,7 +541,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
                 }`}
               >
                 {isLocked ? <Lock className="w-3.5 h-3.5" /> : <LockOpen className="w-3.5 h-3.5" />}
-                Lock Formatting (Sacred)
+                {isLocked && vaultActive ? 'Locked & Encrypted' : 'Lock (Sacred)'}
               </button>
 
               <select
@@ -466,7 +581,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
         )}
       </div>
 
-      {activeDuplicate && (
+      {activeDuplicate && !miniMode && (
         <div
           role="status"
           className="mt-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/80 dark:bg-blue-950/40 px-4 py-3 text-sm"

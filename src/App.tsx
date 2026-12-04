@@ -1,60 +1,57 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  CalendarClock,
+  CheckSquare,
   ChevronRight,
   Cloud,
   CloudOff,
+  Command,
   Folder as FolderIcon,
   FolderPlus,
+  GitMerge,
   LayoutGrid,
   List as ListIcon,
+  Lock,
   Menu,
+  MinusCircle,
   Moon,
   RefreshCw,
   Search,
   Settings as SettingsIcon,
   Sparkles,
   Sun,
+  Tag,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
-  AppSettings,
   Attachment,
-  FolderItem,
+  AutoCleanResolution,
   Note,
   NoteVersion,
   SmartOrganizePlan,
+  SyncOutboxItem,
 } from './types/note';
 import {
+  cleanupStorageOrphansAndTombstones,
   consumePendingShareTarget,
-  DEFAULT_FOLDERS,
-  DEFAULT_SETTINGS,
   deleteAttachmentBlob,
+  deleteNotePartitions,
   getAttachmentBlob,
-  loadFolders,
-  loadNotes,
-  loadSettings,
   saveAttachmentBlob,
-  saveFolders,
-  saveNotes,
-  saveSettings,
 } from './lib/storage';
 import {
-  getCachedAccessToken,
-  initGoogleAuth,
-  refreshTokenWithGis,
-  signInWithGoogleDrive,
-  signOutGoogle,
-  type GoogleSessionUser,
-} from './lib/googleAuth';
-import { syncWorkspaceWithDrive } from './lib/driveSync';
+  decryptVaultBlob,
+  encryptVaultBlob,
+  encryptVaultText,
+} from './lib/cryptoVault';
 import {
-  backfillEmbeddings,
-  classifyNoteFolder,
+  formatAiErrorForUser,
   generateEmbedding,
   planSmartOrganization,
 } from './lib/ai';
-import { computeTextHash } from './lib/heuristics';
 import {
   ensureFolderHierarchy,
   getAncestorPaths,
@@ -63,17 +60,28 @@ import {
   getParentFolder,
   isFolderOrDescendant,
   normalizeFolderPath,
+  renameFolderHierarchy,
   type NoteSortMode,
   type NoteTypeFilter,
 } from './lib/folders';
 import { importNotesFromAnyApp, type ImportSourceFormat } from './lib/noteImporters';
+import { exportWorkspaceZipArchive } from './lib/workspaceExporter';
+import { parseSearchQuery, searchNotesHybrid } from './lib/searchEngine';
+import { useWorkspaceStore } from './hooks/useWorkspaceStore';
+import { ENCRYPTED_PLACEHOLDER, useSacredVault } from './hooks/useSacredVault';
+import { useDriveSync } from './hooks/useDriveSync';
+import { useAiPipeline } from './hooks/useAiPipeline';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useReminders } from './hooks/useReminders';
 import { QuickCaptureBar } from './components/QuickCaptureBar';
 import { NoteCard } from './components/NoteCard';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import { SmartOrganizeModal } from './components/SmartOrganizeModal';
+import { AutoCleanModal } from './components/AutoCleanModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ImportModal } from './components/ImportModal';
 import { Sidebar, type SidebarFilter } from './components/Sidebar';
+import { CommandPalette } from './components/CommandPalette';
 import { ConfirmModal } from './components/ConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -89,47 +97,74 @@ function makeVersion(note: Note, reason: NoteVersion['reason']): NoteVersion {
 }
 
 export default function App() {
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [folders, setFolders] = useState<FolderItem[]>(DEFAULT_FOLDERS);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [hydrated, setHydrated] = useState(false);
+  const isQuickCaptureWindow = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('mode') === 'quick-capture',
+    []
+  );
+
+  const {
+    notes,
+    setNotes,
+    folders,
+    setFolders,
+    settings,
+    setSettings,
+    purgedIds,
+    setPurgedIds,
+    syncOutbox,
+    setSyncOutbox,
+    syncConflicts,
+    setSyncConflicts,
+    offlineAiQueue,
+    setOfflineAiQueue,
+    enqueueOfflineAiTask,
+    hydrated,
+    notesRef,
+    foldersRef,
+    settingsRef,
+    purgedRef,
+    outboxRef,
+    offlineAiQueueRef,
+  } = useWorkspaceStore();
 
   const [sidebarOpenMobile, setSidebarOpenMobile] = useState(false);
   const [sidebarCollapsedDesktop, setSidebarCollapsedDesktop] = useState(false);
   const [filter, setFilter] = useState<SidebarFilter>({ type: 'all' });
   const [typeFilter, setTypeFilter] = useState<NoteTypeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchEmbeddingState, setSearchEmbeddingState] = useState<{
+    query: string;
+    vector: number[];
+  } | null>(null);
 
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Smart Organize state
+  // Multi-select batch actions state
+  const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
+  const [batchFolderTarget, setBatchFolderTarget] = useState('Inbox');
+  const [batchTagInput, setBatchTagInput] = useState('');
+
+  // Smart Organize & Batch Auto-Clean state
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoading, setOrganizeLoading] = useState(false);
   const [organizePlan, setOrganizePlan] = useState<SmartOrganizePlan | null>(null);
   const [organizeError, setOrganizeError] = useState<string | null>(null);
+  const [autoCleanOpen, setAutoCleanOpen] = useState(false);
+  const [autoCleanSelectedIds, setAutoCleanSelectedIds] = useState<string[] | undefined>(undefined);
 
-  // Auto-sorting Inbox state
-  const [autoSortingInbox, setAutoSortingInbox] = useState(false);
-
-  // Google Drive Auth & Sync state
-  const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(null);
-  const [driveToken, setDriveToken] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState(false);
-
-  // Import & Backfill state
+  // Import state
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importingNotes, setImportingNotes] = useState(false);
-  const [backfillProgress, setBackfillProgress] = useState<{ done: number; total: number } | null>(
-    null
-  );
-  const backfillAbortRef = useRef<AbortController | null>(null);
 
-  // Focus signals for keyboard shortcuts
+  // Focus signals & search ref
   const [captureFocusSignal, setCaptureFocusSignal] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Share Target handoff state
+  // Share Target & Electron protocol prefill handoff state
   const [sharedDraft, setSharedDraft] = useState<{
     title: string;
     content: string;
@@ -145,115 +180,164 @@ export default function App() {
     onConfirm: () => void;
   } | null>(null);
 
-  const [toast, setToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: 'info' | 'error';
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const notify = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
-    setToast({ message, tone });
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 4000);
-  }, []);
+  const notify = useCallback(
+    (
+      message: string,
+      tone: 'info' | 'error' = 'info',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      setToast({
+        message,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setToast(null), action ? 6500 : 4000);
+    },
+    []
+  );
 
-  const applyTheme = useCallback((theme: AppSettings['theme']) => {
-    const prefersDark =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const isDark = theme === 'dark' || (theme === 'system' && prefersDark);
-    document.documentElement.classList.toggle('dark', isDark);
-    try {
-      localStorage.setItem('dropkeep-theme', theme);
-    } catch {
-      // Ignore storage restriction
-    }
-  }, []);
+  // M1 + M5 + M14: Sacred Vault Hook
+  const {
+    vaultPassphrase,
+    vaultPassRef,
+    decryptedContents,
+    setDecryptedContents,
+    isVaultConfigured,
+    isVaultLocked,
+    resolvedNotes,
+    encryptNoteAttachments,
+    handleSetupVault,
+    handleUnlockVault,
+    handleUnlockWithRecovery,
+    handleGenerateRecoveryKit,
+    handleLockVault,
+    handleDisableVault,
+    decryptAttachmentForPreview,
+  } = useSacredVault({
+    notes,
+    notesRef,
+    setNotes,
+    settings,
+    setSettings,
+    notify,
+  });
 
-  // Initial IndexedDB hydration
+  // M1 + M6 + M7 + M8: Google Drive Sync & CLI Bridge Hook
+  const {
+    googleUser,
+    driveToken,
+    syncing,
+    runDriveSync,
+    flushOutboxNow,
+    handleSignInGoogle,
+    handleSignOutGoogle,
+    handleResolveConflict,
+    handlePushBridge,
+    handlePullBridge,
+  } = useDriveSync({
+    hydrated,
+    notes,
+    folders,
+    notesRef,
+    foldersRef,
+    settingsRef,
+    purgedRef,
+    outboxRef,
+    vaultPassRef,
+    setNotes,
+    setFolders,
+    setSettings,
+    setPurgedIds,
+    setSyncOutbox,
+    setSyncConflicts,
+    setDecryptedContents,
+    onRequestConfirm: setConfirmState,
+    notify,
+  });
+
+  // M1 + M7: Offline AI Queue, OCR, Embedding & Inbox Sort Hook
+  const {
+    autoSortingInbox,
+    backfillProgress,
+    indexNoteEmbeddingAsync,
+    extractAttachmentOcrAsync,
+    autoClassifyNoteAsync,
+    handleAutoSortInbox,
+    startBackfill,
+  } = useAiPipeline({
+    hydrated,
+    notesRef,
+    foldersRef,
+    settingsRef,
+    offlineAiQueue,
+    offlineAiQueueRef,
+    enqueueOfflineAiTask,
+    setOfflineAiQueue,
+    setNotes,
+    setFolders,
+    notify,
+  });
+
+  // M1 + M11: Due Reminders & Native/Web Notification Hook
+  const { ensureNotificationPermission } = useReminders({
+    hydrated,
+    notes,
+    notesRef,
+    setNotes,
+    onOpenNote: (id) => setEditingNoteId(id),
+    notify,
+  });
+
+  // M1 + M3: Keyboard Shortcuts & IPC Deep-Links
+  useKeyboardShortcuts({
+    paletteOpen,
+    setPaletteOpen,
+    confirmOpen: Boolean(confirmState),
+    closeConfirm: () => setConfirmState(null),
+    editingNoteId,
+    setEditingNoteId,
+    organizeOpen,
+    setOrganizeOpen,
+    autoCleanOpen,
+    setAutoCleanOpen,
+    importModalOpen,
+    setImportModalOpen,
+    settingsOpen,
+    setSettingsOpen,
+    selectedCount: selectedNoteIds.size,
+    clearSelection: () => setSelectedNoteIds(new Set()),
+    searchQuery,
+    setSearchQuery,
+    searchInputRef,
+    onFocusCapture: () => setCaptureFocusSignal((n) => n + 1),
+    onOpenReminderNote: (noteId) => setEditingNoteId(noteId),
+  });
+
+  // M3: Listen for dropkeep:// protocol capture prefill payloads in Electron
   useEffect(() => {
-    let active = true;
-    (async () => {
-      const [loadedNotes, loadedFolders, loadedSettings] = await Promise.all([
-        loadNotes(),
-        loadFolders(),
-        loadSettings(),
-      ]);
-      if (!active) return;
-      setNotes(loadedNotes);
-      setFolders(loadedFolders);
-      setSettings(loadedSettings);
-      applyTheme(loadedSettings.theme);
-      setHydrated(true);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [applyTheme]);
-
-  useEffect(() => {
-    applyTheme(settings.theme);
-    if (settings.theme !== 'system') return;
-    const mql = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => applyTheme('system');
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
-  }, [settings.theme, applyTheme]);
-
-  // Persist IndexedDB changes
-  useEffect(() => {
-    if (!hydrated) return;
-    void saveNotes(notes);
-  }, [notes, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    void saveFolders(folders);
-  }, [folders, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    void saveSettings(settings);
-  }, [settings, hydrated]);
-
-  // Global keyboard shortcuts ('/' search, 'c' quick capture, 'Escape' close)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-
-      if (e.key === 'Escape') {
-        if (confirmState) {
-          setConfirmState(null);
-        } else if (editingNoteId) {
-          setEditingNoteId(null);
-        } else if (organizeOpen) {
-          setOrganizeOpen(false);
-        } else if (importModalOpen) {
-          setImportModalOpen(false);
-        } else if (settingsOpen) {
-          setSettingsOpen(false);
-        } else if (searchQuery) {
-          setSearchQuery('');
-        }
-        return;
+    const unsub = window.electronAPI?.onQuickCaptureFocus((prefill) => {
+      if (prefill && (prefill.title || prefill.text)) {
+        setSharedDraft({
+          title: prefill.title || '',
+          content: prefill.text || '',
+          files: [],
+          token: Date.now(),
+        });
       }
-
-      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
-
-      if (e.key === '/') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if (e.key.toLowerCase() === 'c') {
-        e.preventDefault();
-        setCaptureFocusSignal((n) => n + 1);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmState, editingNoteId, organizeOpen, importModalOpen, settingsOpen, searchQuery]);
+      setCaptureFocusSignal((n) => n + 1);
+    });
+    return () => unsub?.();
+  }, []);
 
   // Web Share Target handoff
   const checkShareTarget = useCallback(async () => {
@@ -288,199 +372,7 @@ export default function App() {
     return () => window.removeEventListener('focus', onFocus);
   }, [checkShareTarget]);
 
-  // Google Auth initialization
-  useEffect(() => {
-    const unsub = initGoogleAuth(
-      (user, token) => {
-        setGoogleUser(user);
-        setDriveToken(token);
-      },
-      () => {
-        setGoogleUser(null);
-        setDriveToken(null);
-      }
-    );
-    return unsub;
-  }, []);
-
-  const notesRef = useRef(notes);
-  const foldersRef = useRef(folders);
-  const settingsRef = useRef(settings);
-  notesRef.current = notes;
-  foldersRef.current = folders;
-  settingsRef.current = settings;
-
-  const syncInFlightRef = useRef(false);
-
-  const runDriveSync = useCallback(
-    async (silent = false) => {
-      if (syncInFlightRef.current) return;
-      if (!navigator.onLine) {
-        if (!silent) notify('Offline — changes are saved locally.', 'info');
-        return;
-      }
-
-      let token = driveToken || getCachedAccessToken();
-      if (!token && googleUser) {
-        try {
-          token = await refreshTokenWithGis(settingsRef.current.customGisClientId);
-          setDriveToken(token);
-        } catch {
-          if (!silent) notify('Please reconnect Google Drive in Settings.', 'error');
-          return;
-        }
-      }
-
-      if (!token) {
-        if (!silent) notify('Sign in with Google to sync to Drive.', 'info');
-        return;
-      }
-
-      syncInFlightRef.current = true;
-      setSyncing(true);
-      try {
-        const result = await syncWorkspaceWithDrive({
-          token,
-          localNotes: notesRef.current,
-          localFolders: foldersRef.current,
-          getLocalBlob: getAttachmentBlob,
-          saveLocalBlob: saveAttachmentBlob,
-        });
-        setNotes(result.mergedNotes);
-        setFolders(result.mergedFolders);
-        setSettings((prev) => ({ ...prev, lastSyncedAt: result.syncedAt }));
-        if (!silent) {
-          notify('Synced with Google Drive (DropKeep Sync).');
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message === 'DRIVE_AUTH_EXPIRED') {
-          setDriveToken(null);
-          if (!silent) notify('Google Drive session expired — please reconnect.', 'error');
-        } else if (!silent) {
-          notify(err instanceof Error ? err.message : 'Drive sync failed.', 'error');
-        }
-      } finally {
-        syncInFlightRef.current = false;
-        setSyncing(false);
-      }
-    },
-    [driveToken, googleUser, notify]
-  );
-
-  useEffect(() => {
-    if (!hydrated || !driveToken) return;
-    const timer = window.setTimeout(() => {
-      void runDriveSync(true);
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [notes, folders, hydrated, driveToken, runDriveSync]);
-
-  useEffect(() => {
-    if (!driveToken) return;
-    const onFocus = () => {
-      void runDriveSync(true);
-    };
-    window.addEventListener('focus', onFocus);
-    const interval = window.setInterval(() => {
-      void runDriveSync(true);
-    }, 60_000);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      window.clearInterval(interval);
-    };
-  }, [driveToken, runDriveSync]);
-
-  const handleSignInGoogle = async () => {
-    try {
-      const res = await signInWithGoogleDrive();
-      setGoogleUser(res.user);
-      setDriveToken(res.accessToken);
-      notify(`Connected Google Drive as ${res.user.email}`);
-      setTimeout(() => void runDriveSync(false), 150);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Google sign-in cancelled.', 'error');
-    }
-  };
-
-  const handleSignOutGoogle = () => {
-    setConfirmState({
-      title: 'Sign out of Google Drive?',
-      description:
-        'Your local notes remain safe on this device, and cloud sync will pause until you sign back in.',
-      confirmLabel: 'Sign out',
-      onConfirm: async () => {
-        setConfirmState(null);
-        await signOutGoogle();
-        setGoogleUser(null);
-        setDriveToken(null);
-        notify('Signed out of Google Drive.');
-      },
-    });
-  };
-
-  const indexNoteEmbeddingAsync = useCallback(
-    async (noteId: string, title: string, content: string) => {
-      const combined = `${title}\n${content}`.trim();
-      if (combined.length < 10 || !navigator.onLine) return;
-      try {
-        const hash = await computeTextHash(combined);
-        const vec = await generateEmbedding(combined, settingsRef.current.proxyPin);
-        setNotes((prev) =>
-          prev.map((n) =>
-            n.id === noteId
-              ? { ...n, embedding: vec, embeddingTextHash: hash }
-              : n
-          )
-        );
-      } catch {
-        // Silent background failure when offline or unconfigured
-      }
-    },
-    []
-  );
-
-  // Auto-sort helper for single note (never alters note.content!)
-  const autoClassifyNoteAsync = useCallback(
-    async (noteId: string, title: string, content: string, tags: string[]) => {
-      if (!navigator.onLine || (!title.trim() && !content.trim())) return;
-      try {
-        const existingFolderNames = foldersRef.current
-          .filter((f) => !f.deletedAt)
-          .map((f) => f.name);
-        const result = await classifyNoteFolder({
-          title,
-          content,
-          tags,
-          existingFolders: existingFolderNames,
-          proxyPin: settingsRef.current.proxyPin,
-        });
-        const targetFolder = normalizeFolderPath(result.suggestedFolder || 'Inbox');
-        const suggestedTags = (result.suggestedTags || [])
-          .map((t) => t.trim().toLowerCase())
-          .filter(Boolean);
-
-        setFolders((prev) => ensureFolderHierarchy([targetFolder], prev));
-        setNotes((prev) =>
-          prev.map((n) => {
-            if (n.id !== noteId) return n;
-            return {
-              ...n,
-              title: n.title.trim() ? n.title : result.suggestedTitle || n.title,
-              folder: targetFolder,
-              tags: Array.from(new Set([...n.tags, ...suggestedTags])),
-              updatedAt: Date.now(),
-            };
-          })
-        );
-        notify(`Auto-sorted into ${targetFolder}`);
-      } catch {
-        // Keep note safely in Inbox if offline or AI error
-      }
-    },
-    [notify]
-  );
-
-  // Create Note
+  // Create Note (M5 encrypted attachments + M11 dueAt + M3 auto-close quick capture)
   const handleCreateNote = async (params: {
     title: string;
     content: string;
@@ -488,37 +380,67 @@ export default function App() {
     autoSort: boolean;
     isPinned: boolean;
     isLocked: boolean;
+    dueAt?: number | null;
     files: File[];
   }) => {
     const now = Date.now();
     const noteId = `note-${now}-${Math.random().toString(36).slice(2, 8)}`;
     const initialFolder = normalizeFolderPath(params.folder || 'Inbox');
+    const shouldEncrypt = Boolean(params.isLocked && vaultPassphrase && settings.vaultSalt);
 
     const attachments: Attachment[] = [];
+    const blobPairs: Array<{ att: Attachment; file: File }> = [];
     for (const file of params.files) {
       const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const blobKey = `local-${attId}`;
-      await saveAttachmentBlob(blobKey, file);
-      attachments.push({
+      const blobToStore =
+        shouldEncrypt && vaultPassphrase
+          ? await encryptVaultBlob(file, vaultPassphrase, settings.vaultSalt)
+          : file;
+      await saveAttachmentBlob(blobKey, blobToStore);
+      const att: Attachment = {
         id: attId,
         name: file.name,
         mimeType: file.type || 'application/octet-stream',
         size: file.size,
         localBlobKey: blobKey,
+        isEncrypted: shouldEncrypt,
         createdAt: now,
-      });
+      };
+      attachments.push(att);
+      blobPairs.push({ att, file });
+    }
+
+    let storedContent = params.content;
+    let encryptedPayload: Note['encryptedPayload'];
+
+    if (shouldEncrypt && vaultPassphrase) {
+      encryptedPayload = await encryptVaultText(
+        params.content,
+        vaultPassphrase,
+        settings.vaultSalt
+      );
+      storedContent = ENCRYPTED_PLACEHOLDER;
+      setDecryptedContents((prev) => ({ ...prev, [noteId]: params.content }));
+    }
+
+    if (params.dueAt) {
+      void ensureNotificationPermission();
     }
 
     const newNote: Note = {
       id: noteId,
       title: params.title,
-      content: params.content,
+      content: storedContent,
       folder: initialFolder,
       tags: [],
       color: 'default',
       isPinned: params.isPinned,
       isArchived: false,
       isLocked: params.isLocked,
+      isEncrypted: shouldEncrypt,
+      encryptedPayload,
+      dueAt: params.dueAt ?? null,
       attachments,
       relatedNoteIds: [],
       history: [],
@@ -530,77 +452,30 @@ export default function App() {
     setFolders((prev) => ensureFolderHierarchy([initialFolder], prev));
     setNotes((prev) => [newNote, ...prev]);
 
-    if (params.autoSort && (params.title.trim() || params.content.trim())) {
+    if (!shouldEncrypt && params.autoSort && (params.title.trim() || params.content.trim())) {
       notify(params.isLocked ? 'Sacred note saved · auto-sorting folder...' : 'Note saved · auto-sorting folder...');
-      void autoClassifyNoteAsync(noteId, newNote.title, newNote.content, []);
+      void autoClassifyNoteAsync(noteId, newNote.title, params.content, []);
     } else {
-      notify(params.isLocked ? 'Sacred note saved (text locked).' : 'Note saved.');
-    }
-
-    void indexNoteEmbeddingAsync(noteId, newNote.title, newNote.content);
-  };
-
-  // Batch Auto-Sort Inbox
-  const handleAutoSortInbox = async () => {
-    const inboxNotes = notes.filter(
-      (n) => !n.deletedAt && !n.isArchived && (n.folder || 'Inbox') === 'Inbox'
-    );
-    if (inboxNotes.length === 0) return;
-    if (!navigator.onLine) {
-      notify('Connect to the internet to auto-sort Inbox notes.', 'error');
-      return;
-    }
-
-    setAutoSortingInbox(true);
-    let movedCount = 0;
-    try {
-      const batch = inboxNotes.slice(0, 15);
-      for (const n of batch) {
-        if (!n.title.trim() && !n.content.trim()) continue;
-        try {
-          const existingFolderNames = foldersRef.current
-            .filter((f) => !f.deletedAt)
-            .map((f) => f.name);
-          const result = await classifyNoteFolder({
-            title: n.title,
-            content: n.content,
-            tags: n.tags,
-            existingFolders: existingFolderNames,
-            proxyPin: settingsRef.current.proxyPin,
-          });
-          const targetFolder = normalizeFolderPath(result.suggestedFolder || 'Inbox');
-          if (targetFolder !== 'Inbox' || (result.suggestedTags && result.suggestedTags.length > 0)) {
-            const suggestedTags = (result.suggestedTags || [])
-              .map((t) => t.trim().toLowerCase())
-              .filter(Boolean);
-            setFolders((prev) => ensureFolderHierarchy([targetFolder], prev));
-            setNotes((prev) =>
-              prev.map((item) =>
-                item.id === n.id
-                  ? {
-                      ...item,
-                      title: item.title.trim() ? item.title : result.suggestedTitle || item.title,
-                      folder: targetFolder,
-                      tags: Array.from(new Set([...item.tags, ...suggestedTags])),
-                      updatedAt: Date.now(),
-                    }
-                  : item
-              )
-            );
-            movedCount += 1;
-          }
-        } catch {
-          // Continue remaining notes
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
       notify(
-        movedCount > 0
-          ? `Auto-sorted ${movedCount} Inbox ${movedCount === 1 ? 'note' : 'notes'} into folders.`
-          : 'Inbox notes reviewed; no moves needed.'
+        shouldEncrypt
+          ? 'Sacred note & attachments encrypted.'
+          : params.isLocked
+          ? 'Sacred note saved (text locked).'
+          : 'Note saved.'
       );
-    } finally {
-      setAutoSortingInbox(false);
+    }
+
+    if (!shouldEncrypt) {
+      void indexNoteEmbeddingAsync(noteId, newNote.title, params.content);
+      for (const pair of blobPairs) {
+        void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+      }
+    }
+
+    if (isQuickCaptureWindow && window.electronAPI?.isElectron) {
+      window.setTimeout(() => {
+        window.electronAPI?.closeQuickCapture();
+      }, 550);
     }
   };
 
@@ -609,40 +484,65 @@ export default function App() {
     targetNoteId: string,
     payload: { title: string; content: string; files: File[] }
   ) => {
+    const existingTarget = notesRef.current.find((n) => n.id === targetNoteId);
+    if (existingTarget?.isEncrypted && !vaultPassphrase) {
+      notify('Unlock your Sacred Vault before merging into an encrypted note.', 'error');
+      return;
+    }
+
     const now = Date.now();
+    const shouldEncryptAtt = Boolean(
+      existingTarget?.isLocked && vaultPassphrase && settings.vaultSalt
+    );
     const addedAttachments: Attachment[] = [];
+    const blobPairs: Array<{ att: Attachment; file: File }> = [];
     for (const file of payload.files) {
       const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const blobKey = `local-${attId}`;
-      await saveAttachmentBlob(blobKey, file);
-      addedAttachments.push({
+      const blobToStore =
+        shouldEncryptAtt && vaultPassphrase
+          ? await encryptVaultBlob(file, vaultPassphrase, settings.vaultSalt)
+          : file;
+      await saveAttachmentBlob(blobKey, blobToStore);
+      const att: Attachment = {
         id: attId,
         name: file.name,
         mimeType: file.type || 'application/octet-stream',
         size: file.size,
         localBlobKey: blobKey,
+        isEncrypted: shouldEncryptAtt,
         createdAt: now,
-      });
+      };
+      addedAttachments.push(att);
+      blobPairs.push({ att, file });
     }
 
-    let updatedTitle = '';
-    let updatedContent = '';
+    const currentPlain =
+      (existingTarget?.isEncrypted ? decryptedContents[targetNoteId] : existingTarget?.content) || '';
+    const addition = [payload.title, payload.content].filter(Boolean).join('\n');
+    const nextPlain =
+      currentPlain && addition
+        ? `${currentPlain.trimEnd()}\n\n${addition}`
+        : currentPlain || addition;
+    const updatedTitle = existingTarget?.title || payload.title;
+
+    let encryptedPayload = existingTarget?.encryptedPayload;
+    let storedContent = nextPlain;
+    if (existingTarget?.isEncrypted && vaultPassphrase && settings.vaultSalt) {
+      encryptedPayload = await encryptVaultText(nextPlain, vaultPassphrase, settings.vaultSalt);
+      storedContent = ENCRYPTED_PLACEHOLDER;
+      setDecryptedContents((prev) => ({ ...prev, [targetNoteId]: nextPlain }));
+    }
 
     setNotes((prev) =>
       prev.map((n) => {
         if (n.id !== targetNoteId) return n;
-        const snapshot = makeVersion(n, 'merge');
-        const addition = [payload.title, payload.content].filter(Boolean).join('\n');
-        const nextContent =
-          n.content && addition
-            ? `${n.content.trimEnd()}\n\n${addition}`
-            : n.content || addition;
-        updatedTitle = n.title || payload.title;
-        updatedContent = nextContent;
+        const snapshot = makeVersion({ ...n, content: currentPlain }, 'merge');
         return {
           ...n,
           title: updatedTitle,
-          content: nextContent,
+          content: storedContent,
+          encryptedPayload,
           attachments: [...(n.attachments || []), ...addedAttachments],
           history: [snapshot, ...(n.history || [])].slice(0, 40),
           updatedAt: now,
@@ -651,76 +551,184 @@ export default function App() {
     );
 
     notify('Merged into existing note (original saved in History).');
-    void indexNoteEmbeddingAsync(targetNoteId, updatedTitle, updatedContent);
+    if (!existingTarget?.isEncrypted) {
+      void indexNoteEmbeddingAsync(targetNoteId, updatedTitle, nextPlain);
+      for (const pair of blobPairs) {
+        void extractAttachmentOcrAsync(targetNoteId, pair.att, pair.file);
+      }
+    }
+
+    if (isQuickCaptureWindow && window.electronAPI?.isElectron) {
+      window.setTimeout(() => {
+        window.electronAPI?.closeQuickCapture();
+      }, 550);
+    }
   };
 
-  const handleSaveNote = (
+  const handleSaveNote = async (
     noteId: string,
     updates: Partial<Note>,
     historyReason?: NoteVersion['reason']
   ) => {
+    const existing = notesRef.current.find((n) => n.id === noteId);
+    if (!existing) return;
+
     const now = Date.now();
-    let changedText = false;
-    let nextTitle = '';
-    let nextContent = '';
+    const currentPlain = existing.isEncrypted
+      ? (decryptedContents[noteId] ?? '')
+      : existing.content;
+    const nextPlain = updates.content !== undefined ? updates.content : currentPlain;
+    const nextTitle = updates.title !== undefined ? updates.title : existing.title;
+    const nextLocked = updates.isLocked !== undefined ? updates.isLocked : existing.isLocked;
+    const sanitizedFolder =
+      updates.folder !== undefined ? normalizeFolderPath(updates.folder) : existing.folder;
 
-    const sanitizedUpdates =
-      updates.folder !== undefined
-        ? { ...updates, folder: normalizeFolderPath(updates.folder) }
-        : updates;
+    let workingAttachments = updates.attachments ?? existing.attachments ?? [];
 
-    setNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== noteId) return n;
-        const titleChanged =
-          sanitizedUpdates.title !== undefined && sanitizedUpdates.title !== n.title;
-        const contentChanged =
-          sanitizedUpdates.content !== undefined && sanitizedUpdates.content !== n.content;
-        changedText = titleChanged || contentChanged;
-
-        const nextHistory =
-          historyReason && changedText
-            ? [makeVersion(n, historyReason), ...(n.history || [])].slice(0, 40)
-            : n.history || [];
-
-        nextTitle = sanitizedUpdates.title ?? n.title;
-        nextContent = sanitizedUpdates.content ?? n.content;
-
-        return {
-          ...n,
-          ...sanitizedUpdates,
-          history: nextHistory,
-          updatedAt: now,
-        };
-      })
-    );
-
-    if (sanitizedUpdates.folder) {
-      setFolders((prev) => ensureFolderHierarchy([sanitizedUpdates.folder!], prev));
+    // Enqueue Drive deletion if any synced attachments were removed
+    if (updates.attachments) {
+      const nextAttIds = new Set(updates.attachments.map((a) => a.id));
+      const removedAtts = (existing.attachments || []).filter((a) => !nextAttIds.has(a.id));
+      for (const rAtt of removedAtts) {
+        if (rAtt.localBlobKey) void deleteAttachmentBlob(rAtt.localBlobKey);
+        if (rAtt.driveFileId) {
+          setSyncOutbox((prev) => [
+            ...prev,
+            {
+              id: `outbox-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              type: 'delete-drive-file',
+              driveFileId: rAtt.driveFileId,
+              attempts: 0,
+              nextRetryAt: now,
+              createdAt: now,
+            },
+          ]);
+        }
+      }
     }
 
-    if (changedText) {
-      void indexNoteEmbeddingAsync(noteId, nextTitle, nextContent);
+    const titleChanged = nextTitle !== existing.title;
+    const contentChanged = nextPlain !== currentPlain;
+    const nextHistory =
+      historyReason && (titleChanged || contentChanged)
+        ? [makeVersion({ ...existing, content: currentPlain }, historyReason), ...(existing.history || [])].slice(0, 40)
+        : existing.history || [];
+
+    // Re-encrypt note body & attachments if Vault is active & note isLocked
+    let isEncrypted = Boolean(existing.isEncrypted);
+    let encryptedPayload = existing.encryptedPayload;
+    let storedContent = nextPlain;
+
+    if (nextLocked && vaultPassphrase && settings.vaultSalt) {
+      isEncrypted = true;
+      encryptedPayload = await encryptVaultText(nextPlain, vaultPassphrase, settings.vaultSalt);
+      storedContent = ENCRYPTED_PLACEHOLDER;
+      setDecryptedContents((prev) => ({ ...prev, [noteId]: nextPlain }));
+      if (workingAttachments.some((a) => !a.isEncrypted)) {
+        workingAttachments = await encryptNoteAttachments(
+          workingAttachments,
+          vaultPassphrase,
+          settings.vaultSalt
+        );
+      }
+    } else if (!nextLocked && existing.isEncrypted) {
+      isEncrypted = false;
+      encryptedPayload = undefined;
+      storedContent = nextPlain;
+      if (vaultPassphrase && workingAttachments.some((a) => a.isEncrypted)) {
+        workingAttachments = await Promise.all(
+          workingAttachments.map(async (att) => {
+            if (!att.isEncrypted || !att.localBlobKey) return { ...att, isEncrypted: false };
+            const rawBlob = await getAttachmentBlob(att.localBlobKey);
+            if (!rawBlob) return { ...att, isEncrypted: false };
+            try {
+              const plainBlob = await decryptVaultBlob(rawBlob, vaultPassphrase, att.mimeType);
+              await saveAttachmentBlob(att.localBlobKey, plainBlob);
+              return { ...att, isEncrypted: false };
+            } catch {
+              return att;
+            }
+          })
+        );
+      }
+    }
+
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === noteId
+          ? {
+              ...n,
+              ...updates,
+              title: nextTitle,
+              content: storedContent,
+              folder: sanitizedFolder,
+              attachments: workingAttachments,
+              isLocked: nextLocked,
+              isEncrypted,
+              encryptedPayload,
+              history: nextHistory,
+              updatedAt: now,
+            }
+          : n
+      )
+    );
+
+    if (updates.folder) {
+      setFolders((prev) => ensureFolderHierarchy([sanitizedFolder], prev));
+    }
+
+    if ((titleChanged || contentChanged) && !isEncrypted) {
+      void indexNoteEmbeddingAsync(noteId, nextTitle, nextPlain);
+    }
+  };
+
+  const handleAttachFilesToNote = async (noteId: string, fileList: FileList) => {
+    const existing = notesRef.current.find((n) => n.id === noteId);
+    if (!existing) return;
+    const shouldEncrypt = Boolean(existing.isLocked && vaultPassphrase && settings.vaultSalt);
+    if (existing.isEncrypted && !vaultPassphrase) {
+      notify('Unlock Sacred Vault before attaching files to an encrypted note.', 'error');
+      return;
+    }
+
+    const added: Attachment[] = [];
+    const blobPairs: Array<{ att: Attachment; file: File }> = [];
+    for (const file of Array.from(fileList)) {
+      const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const blobKey = `local-${attId}`;
+      const blobToStore =
+        shouldEncrypt && vaultPassphrase
+          ? await encryptVaultBlob(file, vaultPassphrase, settings.vaultSalt)
+          : file;
+      await saveAttachmentBlob(blobKey, blobToStore);
+      const att: Attachment = {
+        id: attId,
+        name: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        localBlobKey: blobKey,
+        isEncrypted: shouldEncrypt,
+        createdAt: Date.now(),
+      };
+      added.push(att);
+      blobPairs.push({ att, file });
+    }
+    const nextAtts = [...(existing.attachments || []), ...added];
+    await handleSaveNote(noteId, { attachments: nextAtts });
+    if (!existing.isEncrypted && !shouldEncrypt) {
+      for (const pair of blobPairs) {
+        void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+      }
     }
   };
 
   const handleRestoreVersion = (noteId: string, version: NoteVersion) => {
-    const now = Date.now();
-    setNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== noteId) return n;
-        const snapshot = makeVersion(n, 'restore');
-        return {
-          ...n,
-          title: version.title,
-          content: version.content,
-          history: [snapshot, ...(n.history || [])].slice(0, 40),
-          updatedAt: now,
-        };
-      })
+    void handleSaveNote(
+      noteId,
+      { title: version.title, content: version.content },
+      'restore'
     );
     notify('Restored previous version.');
-    void indexNoteEmbeddingAsync(noteId, version.title, version.content);
   };
 
   const handleTogglePin = (noteId: string) => {
@@ -731,12 +739,14 @@ export default function App() {
     );
   };
 
-  const handleToggleLock = (noteId: string) => {
-    setNotes((prev) =>
-      prev.map((n) =>
-        n.id === noteId ? { ...n, isLocked: !n.isLocked, updatedAt: Date.now() } : n
-      )
-    );
+  const handleToggleLock = async (noteId: string) => {
+    const target = notesRef.current.find((n) => n.id === noteId);
+    if (!target) return;
+    if (target.isEncrypted && !vaultPassphrase) {
+      notify('Unlock Sacred Vault in Settings before changing lock state.', 'error');
+      return;
+    }
+    await handleSaveNote(noteId, { isLocked: !target.isLocked });
   };
 
   const handleToggleArchive = (noteId: string) => {
@@ -758,6 +768,11 @@ export default function App() {
           : n
       )
     );
+    setSelectedNoteIds((prev) => {
+      const next = new Set(prev);
+      next.delete(noteId);
+      return next;
+    });
     notify('Moved note to Trash.');
   };
 
@@ -779,10 +794,25 @@ export default function App() {
       confirmLabel: 'Delete Permanently',
       onConfirm: async () => {
         setConfirmState(null);
+        const now = Date.now();
+        const outboxAdditions: SyncOutboxItem[] = [];
         for (const att of note.attachments || []) {
-          if (att.localBlobKey) {
-            await deleteAttachmentBlob(att.localBlobKey);
+          if (att.localBlobKey) await deleteAttachmentBlob(att.localBlobKey);
+          if (att.driveFileId) {
+            outboxAdditions.push({
+              id: `outbox-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              type: 'delete-drive-file',
+              driveFileId: att.driveFileId,
+              attempts: 0,
+              nextRetryAt: now,
+              createdAt: now,
+            });
           }
+        }
+        await deleteNotePartitions(note.id);
+        setPurgedIds((prev) => ({ ...prev, [note.id]: now }));
+        if (outboxAdditions.length > 0) {
+          setSyncOutbox((prev) => [...prev, ...outboxAdditions]);
         }
         setNotes((prev) => prev.filter((n) => n.id !== note.id));
         notify('Note permanently deleted.');
@@ -799,10 +829,29 @@ export default function App() {
       confirmLabel: 'Empty Trash',
       onConfirm: async () => {
         setConfirmState(null);
+        const now = Date.now();
+        const nextPurged: Record<string, number> = {};
+        const outboxAdditions: SyncOutboxItem[] = [];
         for (const n of trashed) {
+          nextPurged[n.id] = now;
           for (const att of n.attachments || []) {
             if (att.localBlobKey) await deleteAttachmentBlob(att.localBlobKey);
+            if (att.driveFileId) {
+              outboxAdditions.push({
+                id: `outbox-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                type: 'delete-drive-file',
+                driveFileId: att.driveFileId,
+                attempts: 0,
+                nextRetryAt: now,
+                createdAt: now,
+              });
+            }
           }
+          await deleteNotePartitions(n.id);
+        }
+        setPurgedIds((prev) => ({ ...prev, ...nextPurged }));
+        if (outboxAdditions.length > 0) {
+          setSyncOutbox((prev) => [...prev, ...outboxAdditions]);
         }
         setNotes((prev) => prev.filter((n) => !n.deletedAt));
         notify('Trash emptied.');
@@ -811,8 +860,8 @@ export default function App() {
   };
 
   const handleToggleCheckbox = (noteId: string, lineIndex: number) => {
-    const target = notes.find((n) => n.id === noteId);
-    if (!target || target.isLocked) return;
+    const target = resolvedNotes.find((n) => n.id === noteId);
+    if (!target || target.isLocked || (target.isEncrypted && isVaultLocked)) return;
     const lines = target.content.split('\n');
     const line = lines[lineIndex];
     if (!line) return;
@@ -820,7 +869,7 @@ export default function App() {
       /^(\s*-\s+\[)([ xX])(\]\s+.*)$/,
       (_, pre, state, post) => `${pre}${state.toLowerCase() === 'x' ? ' ' : 'x'}${post}`
     );
-    handleSaveNote(noteId, { content: lines.join('\n') });
+    void handleSaveNote(noteId, { content: lines.join('\n') });
   };
 
   const handleCreateFolder = (rawPath: string) => {
@@ -836,6 +885,50 @@ export default function App() {
     setFolders((prev) => ensureFolderHierarchy([normalized], prev));
     setFilter({ type: 'folder', folder: normalized });
     notify(`Created folder "${normalized}".`);
+  };
+
+  const handleRenameFolder = (oldPath: string, newPath: string) => {
+    const result = renameFolderHierarchy({
+      oldPath,
+      newPath,
+      folders,
+      notes,
+    });
+    if (result.renamedPath === normalizeFolderPath(oldPath)) return;
+    setFolders(result.folders);
+    setNotes(result.notes);
+    if (filter.type === 'folder' && isFolderOrDescendant(filter.folder, oldPath)) {
+      const normalizedOld = normalizeFolderPath(oldPath);
+      const suffix = filter.folder.slice(normalizedOld.length);
+      setFilter({ type: 'folder', folder: normalizeFolderPath(`${result.renamedPath}${suffix}`) });
+    }
+    notify(`Updated folder to "${result.renamedPath}" (${result.movedNotesCount} notes updated).`);
+  };
+
+  // M10: Drag-and-drop folder hierarchy reparenting
+  const handleReparentFolder = (oldPath: string, newParentPath: string | null) => {
+    const normalizedOld = normalizeFolderPath(oldPath);
+    if (!normalizedOld || normalizedOld === 'Inbox') return;
+    const leaf = getFolderLeafName(normalizedOld);
+    const normalizedParent = newParentPath ? normalizeFolderPath(newParentPath) : '';
+    if (normalizedParent && isFolderOrDescendant(normalizedParent, normalizedOld)) {
+      notify('Cannot move a folder into itself or one of its subfolders.', 'error');
+      return;
+    }
+    const targetPath = normalizedParent ? normalizeFolderPath(`${normalizedParent}/${leaf}`) : leaf;
+    if (targetPath === normalizedOld) return;
+    handleRenameFolder(normalizedOld, targetPath);
+  };
+
+  const handleDropNoteToFolder = (noteId: string, folderPath: string) => {
+    const norm = normalizeFolderPath(folderPath);
+    setFolders((prev) => ensureFolderHierarchy([norm], prev));
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === noteId ? { ...n, folder: norm, updatedAt: Date.now() } : n
+      )
+    );
+    notify(`Moved note into ${norm}.`);
   };
 
   const handleDeleteFolder = (folderPath: string) => {
@@ -882,8 +975,12 @@ export default function App() {
 
   const handleCopyNote = async (note: Note) => {
     const text = note.title.trim() ? `${note.title.trim()}\n\n${note.content}` : note.content;
-    await navigator.clipboard.writeText(text);
-    notify('Copied note to clipboard.');
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('Copied note to clipboard.');
+    } catch {
+      notify('Clipboard permission blocked.', 'error');
+    }
   };
 
   const handleExportBackup = () => {
@@ -906,43 +1003,43 @@ export default function App() {
     notify('Workspace JSON backup downloaded.');
   };
 
-  // Backfill embeddings queue
-  const startBackfill = useCallback(
-    async (targetNotes: Note[]) => {
-      if (!navigator.onLine) {
-        notify('Connect to the internet to index note embeddings.', 'error');
-        return;
-      }
-      backfillAbortRef.current?.abort();
-      const controller = new AbortController();
-      backfillAbortRef.current = controller;
-
-      const count = await backfillEmbeddings({
-        notes: targetNotes,
-        proxyPin: settingsRef.current.proxyPin,
-        signal: controller.signal,
-        onProgress: (done, total) => {
-          if (total === 0 || done >= total) {
-            setBackfillProgress(null);
-          } else {
-            setBackfillProgress({ done, total });
-          }
-        },
-        onNoteEmbedded: (noteId, embedding, hash) => {
-          setNotes((prev) =>
-            prev.map((n) =>
-              n.id === noteId ? { ...n, embedding, embeddingTextHash: hash } : n
-            )
-          );
-        },
+  // M13: Portable ZIP Archive Exporter
+  const handleExportZip = async () => {
+    try {
+      const zipRes = await exportWorkspaceZipArchive({
+        notes: resolvedNotes,
+        folders: folders.filter((f) => !f.deletedAt).map((f) => f.name),
+        purgedNoteIds: purgedIds,
       });
-      setBackfillProgress(null);
-      if (count > 0) {
-        notify(`Indexed ${count} notes for semantic duplicate detection.`);
-      }
-    },
-    [notify]
-  );
+      const url = URL.createObjectURL(zipRes.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dropkeep-export-${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify(
+        `Exported portable ZIP (${zipRes.exportedNotes} notes, ${zipRes.exportedAttachments} attachments).`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'ZIP export failed.', 'error');
+    }
+  };
+
+  // M14: Storage orphan & stale tombstone cleanup
+  const handleCleanupStorage = async () => {
+    const res = await cleanupStorageOrphansAndTombstones({
+      notes: notesRef.current,
+      purgedIds: purgedRef.current,
+    });
+    setPurgedIds(res.nextPurgedIds);
+    notify(
+      res.removedOrphanCount + res.prunedTombstoneCount > 0
+        ? `Cleaned ${res.removedOrphanCount} orphan blobs & ${res.prunedTombstoneCount} expired tombstones.`
+        : 'Storage is already clean — no orphans found.'
+    );
+  };
 
   const handleImportFiles = async (files: FileList, format: ImportSourceFormat) => {
     setImportingNotes(true);
@@ -983,13 +1080,13 @@ export default function App() {
     try {
       const folderNames = folders.filter((f) => !f.deletedAt).map((f) => f.name);
       const plan = await planSmartOrganization({
-        notes,
+        notes: resolvedNotes,
         folders: folderNames,
         proxyPin: settings.proxyPin,
       });
       setOrganizePlan(plan);
     } catch (err) {
-      setOrganizeError(err instanceof Error ? err.message : 'Smart Organize failed.');
+      setOrganizeError(formatAiErrorForUser(err, 'Smart Organize failed.'));
     } finally {
       setOrganizeLoading(false);
     }
@@ -1084,6 +1181,276 @@ export default function App() {
     notify('Applied selected Smart Organize improvements.');
   };
 
+  const handleApplyAutoClean = (resolutions: AutoCleanResolution[]) => {
+    if (resolutions.length === 0) {
+      setAutoCleanOpen(false);
+      setAutoCleanSelectedIds(undefined);
+      return;
+    }
+
+    const now = Date.now();
+    const resMap = new Map(resolutions.filter((r) => r.applyClean).map((r) => [r.noteId, r]));
+    const newFolderPaths: string[] = [];
+    let updatedCount = 0;
+
+    setNotes((prev) =>
+      prev.map((n) => {
+        if (n.isLocked || n.isEncrypted) return n;
+        const r = resMap.get(n.id);
+        if (!r) return n;
+
+        const targetFolder = normalizeFolderPath(r.finalFolder || n.folder || 'Inbox');
+        if (targetFolder) newFolderPaths.push(targetFolder);
+
+        const nextTags = Array.from(
+          new Set([
+            ...(n.tags || []).map((t) => t.toLowerCase()),
+            ...(r.finalTags || []).map((t) => t.toLowerCase()),
+          ])
+        );
+
+        const textChanged = r.finalTitle !== n.title || r.finalContent !== n.content;
+        const metaChanged =
+          targetFolder !== n.folder || nextTags.length !== (n.tags || []).length;
+
+        if (!textChanged && !metaChanged) return n;
+
+        updatedCount += 1;
+        const nextHistory = textChanged
+          ? [makeVersion(n, 'ai-clean'), ...(n.history || [])].slice(0, 40)
+          : n.history || [];
+
+        return {
+          ...n,
+          title: r.finalTitle,
+          content: r.finalContent,
+          folder: targetFolder,
+          tags: nextTags,
+          history: nextHistory,
+          updatedAt: now,
+        };
+      })
+    );
+
+    if (newFolderPaths.length > 0) {
+      setFolders((prev) => ensureFolderHierarchy(newFolderPaths, prev));
+    }
+
+    setAutoCleanOpen(false);
+    setAutoCleanSelectedIds(undefined);
+    setSelectedNoteIds(new Set());
+    notify(
+      updatedCount > 0
+        ? `Auto-cleaned & updated ${updatedCount} ${
+            updatedCount === 1 ? 'note' : 'notes'
+          } (originals saved in History).`
+        : 'No note changes needed.'
+    );
+
+    if (updatedCount > 0) {
+      window.setTimeout(() => void startBackfill(notesRef.current), 400);
+    }
+  };
+
+  // Debounced semantic search embedding for hybrid ranking
+  const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
+  useEffect(() => {
+    const free = parsedQuery.freeText.trim();
+    if (free.length < 3 || !navigator.onLine) {
+      setSearchEmbeddingState(null);
+      return;
+    }
+    const hasEmbeddings = resolvedNotes.some((n) => !n.deletedAt && n.embedding?.length);
+    if (!hasEmbeddings) return;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const vec = await generateEmbedding(
+          free,
+          settingsRef.current.proxyPin,
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          setSearchEmbeddingState({ query: searchQuery, vector: vec });
+        }
+      } catch {
+        // Fallback silently to lexical search
+      }
+    }, 420);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [parsedQuery.freeText, searchQuery, resolvedNotes, settingsRef]);
+
+  // Multi-select Batch Handlers (M10 upgrades)
+  const toggleSelectNote = (noteId: string) => {
+    setSelectedNoteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(noteId)) next.delete(noteId);
+      else next.add(noteId);
+      return next;
+    });
+  };
+
+  const handleBatchMoveFolder = () => {
+    if (selectedNoteIds.size === 0) return;
+    const norm = normalizeFolderPath(batchFolderTarget);
+    const now = Date.now();
+    setFolders((prev) => ensureFolderHierarchy([norm], prev));
+    setNotes((prev) =>
+      prev.map((n) => (selectedNoteIds.has(n.id) ? { ...n, folder: norm, updatedAt: now } : n))
+    );
+    notify(`Moved ${selectedNoteIds.size} notes to ${norm}.`);
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchAddTag = () => {
+    const cleanTag = batchTagInput.trim().replace(/^#/, '').toLowerCase();
+    if (!cleanTag || selectedNoteIds.size === 0) return;
+    const now = Date.now();
+    setNotes((prev) =>
+      prev.map((n) =>
+        selectedNoteIds.has(n.id)
+          ? { ...n, tags: Array.from(new Set([...n.tags, cleanTag])), updatedAt: now }
+          : n
+      )
+    );
+    notify(`Tagged ${selectedNoteIds.size} notes with #${cleanTag}.`);
+    setBatchTagInput('');
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchRemoveTag = () => {
+    const cleanTag = batchTagInput.trim().replace(/^#/, '').toLowerCase();
+    if (!cleanTag || selectedNoteIds.size === 0) return;
+    const now = Date.now();
+    setNotes((prev) =>
+      prev.map((n) =>
+        selectedNoteIds.has(n.id)
+          ? { ...n, tags: n.tags.filter((t) => t.toLowerCase() !== cleanTag), updatedAt: now }
+          : n
+      )
+    );
+    notify(`Removed #${cleanTag} from ${selectedNoteIds.size} notes.`);
+    setBatchTagInput('');
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchAutoClean = () => {
+    if (selectedNoteIds.size === 0) return;
+    setAutoCleanSelectedIds(Array.from(selectedNoteIds));
+    setAutoCleanOpen(true);
+  };
+
+  const handleBatchMerge = () => {
+    if (selectedNoteIds.size < 2) {
+      notify('Select at least 2 notes to merge.', 'error');
+      return;
+    }
+    const selected = notesRef.current.filter((n) => selectedNoteIds.has(n.id));
+    if (selected.some((n) => n.isLocked || n.isEncrypted)) {
+      notify(
+        'Cannot merge Sacred Locked or encrypted notes. Deselect locked notes first.',
+        'error'
+      );
+      return;
+    }
+    const sorted = [...selected].sort(
+      (a, b) => Number(b.isPinned) - Number(a.isPinned) || a.createdAt - b.createdAt
+    );
+    const target = sorted[0];
+    const sources = sorted.slice(1);
+    const sourceIds = new Set(sources.map((s) => s.id));
+    const now = Date.now();
+
+    const snapshot = makeVersion(target, 'merge');
+    const mergedContent = [
+      target.content.trim(),
+      ...sources.map((s) =>
+        [s.title.trim() ? `## ${s.title.trim()}` : '', s.content.trim()].filter(Boolean).join('\n')
+      ),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const mergedTags = Array.from(
+      new Set([...target.tags, ...sources.flatMap((s) => s.tags || [])])
+    );
+    const mergedAttachments = [
+      ...(target.attachments || []),
+      ...sources.flatMap((s) => s.attachments || []),
+    ];
+    const mergedRelated = Array.from(
+      new Set([
+        ...(target.relatedNoteIds || []),
+        ...sources.flatMap((s) => s.relatedNoteIds || []),
+      ])
+    ).filter((id) => id !== target.id && !sourceIds.has(id));
+
+    setNotes((prev) =>
+      prev.map((n) => {
+        if (n.id === target.id) {
+          return {
+            ...n,
+            content: mergedContent,
+            tags: mergedTags,
+            attachments: mergedAttachments,
+            relatedNoteIds: mergedRelated,
+            history: [snapshot, ...(n.history || [])].slice(0, 40),
+            updatedAt: now,
+          };
+        }
+        if (sourceIds.has(n.id)) {
+          return { ...n, deletedAt: now, isPinned: false, updatedAt: now };
+        }
+        return n;
+      })
+    );
+
+    notify(`Merged ${sources.length} notes into "${target.title || 'Untitled Note'}" (History saved).`);
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchArchive = () => {
+    if (selectedNoteIds.size === 0) return;
+    const now = Date.now();
+    setNotes((prev) =>
+      prev.map((n) =>
+        selectedNoteIds.has(n.id) ? { ...n, isArchived: true, isPinned: false, updatedAt: now } : n
+      )
+    );
+    notify(`Archived ${selectedNoteIds.size} notes.`);
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchLock = (locked: boolean) => {
+    if (selectedNoteIds.size === 0) return;
+    const ids = Array.from(selectedNoteIds);
+    void Promise.all(
+      ids.map((id) => {
+        const target = notesRef.current.find((n) => n.id === id);
+        if (!target || (target.isEncrypted && !vaultPassphrase)) return Promise.resolve();
+        return handleSaveNote(id, { isLocked: locked });
+      })
+    );
+    notify(`${locked ? 'Locked' : 'Unlocked'} ${ids.length} notes.`);
+    setSelectedNoteIds(new Set());
+  };
+
+  const handleBatchTrash = () => {
+    if (selectedNoteIds.size === 0) return;
+    const now = Date.now();
+    setNotes((prev) =>
+      prev.map((n) =>
+        selectedNoteIds.has(n.id) ? { ...n, deletedAt: now, isPinned: false, updatedAt: now } : n
+      )
+    );
+    notify(`Moved ${selectedNoteIds.size} notes to Trash.`);
+    setSelectedNoteIds(new Set());
+  };
+
   // Immediate child subfolders when viewing a folder
   const directSubfolders = useMemo(() => {
     if (filter.type !== 'folder') return [];
@@ -1109,14 +1476,15 @@ export default function App() {
     return Array.from(children).sort((a, b) => a.localeCompare(b));
   }, [filter, folders, notes]);
 
-  // Filtered & sorted notes
+  // Scope + Hybrid Search + Sort (M11 upcoming included)
   const filteredNotes = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const matched = notes.filter((n) => {
+    const scopeMatched = resolvedNotes.filter((n) => {
       if (filter.type === 'trash') {
         if (!n.deletedAt) return false;
       } else if (filter.type === 'archived') {
         if (n.deletedAt || !n.isArchived) return false;
+      } else if (filter.type === 'upcoming') {
+        if (n.deletedAt || n.isArchived || typeof n.dueAt !== 'number') return false;
       } else if (filter.type === 'folder') {
         if (n.deletedAt || n.isArchived || !isFolderOrDescendant(n.folder || 'Inbox', filter.folder)) {
           return false;
@@ -1132,18 +1500,27 @@ export default function App() {
       if (typeFilter === 'checklists' && getChecklistStats(n.content).total === 0) return false;
       if (typeFilter === 'locked' && !n.isLocked) return false;
       if (typeFilter === 'attachments' && (n.attachments || []).length === 0) return false;
-
-      if (!q) return true;
-      return (
-        n.title.toLowerCase().includes(q) ||
-        n.content.toLowerCase().includes(q) ||
-        n.folder.toLowerCase().includes(q) ||
-        n.tags.some((t) => t.toLowerCase().includes(q))
-      );
+      return true;
     });
 
+    if (searchQuery.trim()) {
+      const qVec =
+        searchEmbeddingState && searchEmbeddingState.query === searchQuery
+          ? searchEmbeddingState.vector
+          : null;
+      return searchNotesHybrid({
+        notes: scopeMatched,
+        rawQuery: searchQuery,
+        queryEmbedding: qVec,
+      }).map((hit) => hit.note);
+    }
+
+    if (filter.type === 'upcoming') {
+      return [...scopeMatched].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity));
+    }
+
     const sortMode = settings.noteSort || 'updated';
-    return [...matched].sort((a, b) => {
+    return [...scopeMatched].sort((a, b) => {
       if (sortMode === 'created') return b.createdAt - a.createdAt;
       if (sortMode === 'title') {
         return (a.title || 'Untitled').localeCompare(b.title || 'Untitled', undefined, {
@@ -1156,11 +1533,11 @@ export default function App() {
       }
       return b.updatedAt - a.updatedAt;
     });
-  }, [notes, filter, typeFilter, searchQuery, settings.noteSort]);
+  }, [resolvedNotes, filter, typeFilter, searchQuery, searchEmbeddingState, settings.noteSort]);
 
   const pinnedNotes = useMemo(
     () =>
-      filter.type === 'trash' || filter.type === 'archived'
+      filter.type === 'trash' || filter.type === 'archived' || filter.type === 'upcoming'
         ? []
         : filteredNotes.filter((n) => n.isPinned),
     [filteredNotes, filter.type]
@@ -1168,15 +1545,24 @@ export default function App() {
 
   const regularNotes = useMemo(
     () =>
-      filter.type === 'trash' || filter.type === 'archived'
+      filter.type === 'trash' || filter.type === 'archived' || filter.type === 'upcoming'
         ? filteredNotes
         : filteredNotes.filter((n) => !n.isPinned),
     [filteredNotes, filter.type]
   );
 
   const editingNote = useMemo(
-    () => (editingNoteId ? notes.find((n) => n.id === editingNoteId) || null : null),
-    [notes, editingNoteId]
+    () => (editingNoteId ? resolvedNotes.find((n) => n.id === editingNoteId) || null : null),
+    [resolvedNotes, editingNoteId]
+  );
+
+  const sortedFolderNames = useMemo(
+    () =>
+      folders
+        .filter((f) => !f.deletedAt)
+        .map((f) => f.name)
+        .sort((a, b) => (a === 'Inbox' ? -1 : b === 'Inbox' ? 1 : a.localeCompare(b))),
+    [folders]
   );
 
   const isDarkActive =
@@ -1191,6 +1577,8 @@ export default function App() {
   const viewTitle =
     filter.type === 'all'
       ? 'All Notes'
+      : filter.type === 'upcoming'
+      ? 'Today & Upcoming'
       : filter.type === 'folder'
       ? getFolderLeafName(filter.folder)
       : filter.type === 'tag'
@@ -1207,10 +1595,75 @@ export default function App() {
   const [inlineSubfolderOpen, setInlineSubfolderOpen] = useState(false);
   const [inlineSubfolderName, setInlineSubfolderName] = useState('');
 
+  // M3: Dedicated Compact Electron Quick Capture Window Layout
+  if (isQuickCaptureWindow) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-3 flex flex-col justify-between gap-3">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <div className="flex items-center gap-2">
+              <span className="font-display text-sm font-bold tracking-tight">DropKeep Quick Capture</span>
+              {vaultPassphrase && (
+                <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                  Vault Unlocked
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <a
+                href="/"
+                className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Open Full App
+              </a>
+              {window.electronAPI?.isElectron && (
+                <button
+                  type="button"
+                  onClick={() => window.electronAPI?.closeQuickCapture()}
+                  aria-label="Close Quick Capture"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <QuickCaptureBar
+            notes={resolvedNotes.filter((n) => !(n.isEncrypted && isVaultLocked))}
+            folders={folders}
+            activeFolderFilter="ALL"
+            autoSortOnCapture={settings.autoSortOnCapture}
+            proxyPin={settings.proxyPin}
+            focusSignal={captureFocusSignal}
+            vaultActive={Boolean(vaultPassphrase)}
+            miniMode
+            sharedDraft={sharedDraft}
+            onCreateNote={handleCreateNote}
+            onMergeIntoNote={handleMergeIntoNote}
+          />
+        </div>
+
+        {toast && (
+          <div
+            role="status"
+            className={`rounded-xl border px-3 py-2 text-xs font-medium ${
+              toast.tone === 'error'
+                ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 text-rose-900 dark:text-rose-200'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100'
+            }`}
+          >
+            {toast.message}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 h-16 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-3">
+      <header className="no-print sticky top-0 z-30 h-16 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -1243,7 +1696,7 @@ export default function App() {
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search notes, folders, #tags ( / )"
+            placeholder="Search or folder:, tag:, is:locked ( / )"
             className="w-full min-h-[40px] pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:border-blue-500 focus:outline-none transition-colors"
           />
           {searchQuery && (
@@ -1259,6 +1712,16 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            title="Command Palette (Cmd/Ctrl + K)"
+            className="hidden sm:inline-flex min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 items-center gap-1 transition-colors"
+          >
+            <Command className="w-3.5 h-3.5" />
+            <span>K</span>
+          </button>
+
           <PWAInstallButton compact />
 
           <button
@@ -1321,36 +1784,44 @@ export default function App() {
       </header>
 
       {/* Main Workspace Layout */}
-      <div className="flex-1 flex">
+      <div className={editingNote ? 'flex-1 flex no-print' : 'flex-1 flex'}>
         <Sidebar
           openMobile={sidebarOpenMobile}
           onCloseMobile={() => setSidebarOpenMobile(false)}
           collapsedDesktop={sidebarCollapsedDesktop}
           filter={filter}
           onSelectFilter={setFilter}
-          notes={notes}
+          notes={resolvedNotes}
           folders={folders}
           folderSort={settings.folderSort || 'alpha'}
           onChangeFolderSort={(mode) => setSettings((prev) => ({ ...prev, folderSort: mode }))}
           onCreateFolder={handleCreateFolder}
+          onRenameFolder={handleRenameFolder}
+          onReparentFolder={handleReparentFolder}
+          onDropNoteToFolder={handleDropNoteToFolder}
           onDeleteFolder={handleDeleteFolder}
-          onAutoSortInbox={() => void handleAutoSortInbox()}
+          onAutoSortInbox={() => void handleAutoSortInbox(resolvedNotes)}
           autoSortingInbox={autoSortingInbox}
+          onOpenAutoClean={() => {
+            setAutoCleanSelectedIds(undefined);
+            setAutoCleanOpen(true);
+          }}
           onOpenImportModal={() => setImportModalOpen(true)}
           importingNotes={importingNotes}
           backfillProgress={backfillProgress}
-          onTriggerBackfill={() => void startBackfill(notes)}
+          onTriggerBackfill={() => void startBackfill(resolvedNotes)}
         />
 
-        <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 space-y-6 pb-24">
           {filter.type !== 'trash' && (
             <QuickCaptureBar
-              notes={notes}
+              notes={resolvedNotes.filter((n) => !(n.isEncrypted && isVaultLocked))}
               folders={folders}
               activeFolderFilter={filter.type === 'folder' ? filter.folder : 'ALL'}
               autoSortOnCapture={settings.autoSortOnCapture}
               proxyPin={settings.proxyPin}
               focusSignal={captureFocusSignal}
+              vaultActive={Boolean(vaultPassphrase)}
               sharedDraft={sharedDraft}
               onCreateNote={handleCreateNote}
               onMergeIntoNote={handleMergeIntoNote}
@@ -1455,7 +1926,10 @@ export default function App() {
             {/* Header & Workspace Sort/Filter Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-baseline gap-2.5">
-                <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-2">
+                  {filter.type === 'upcoming' && (
+                    <CalendarClock className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  )}
                   {viewTitle}
                 </h1>
                 <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -1466,7 +1940,6 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2">
                 {filter.type !== 'trash' && (
                   <>
-                    {/* Type filter tabs */}
                     <div className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
                       {(
                         [
@@ -1491,7 +1964,18 @@ export default function App() {
                       ))}
                     </div>
 
-                    {/* Note sort dropdown */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoCleanSelectedIds(undefined);
+                        setAutoCleanOpen(true);
+                      }}
+                      className="min-h-[34px] px-3 py-1 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/35 hover:bg-blue-100/70 dark:hover:bg-blue-950/60 text-xs font-semibold text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      <span>Auto-Clean All</span>
+                    </button>
+
                     <select
                       aria-label="Sort notes"
                       value={settings.noteSort || 'updated'}
@@ -1509,7 +1993,6 @@ export default function App() {
                       <option value="folder">Sort: Folder</option>
                     </select>
 
-                    {/* Grid / List Toggle */}
                     <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
                       <button
                         type="button"
@@ -1559,6 +2042,8 @@ export default function App() {
                 <p className="font-display text-base font-semibold text-slate-800 dark:text-slate-200">
                   {searchQuery || typeFilter !== 'all'
                     ? 'No matching notes found'
+                    : filter.type === 'upcoming'
+                    ? 'No upcoming reminders scheduled'
                     : filter.type === 'trash'
                     ? 'Trash is empty'
                     : filter.type === 'archived'
@@ -1568,6 +2053,8 @@ export default function App() {
                 <p className="text-sm text-slate-500 dark:text-slate-400">
                   {searchQuery || typeFilter !== 'all'
                     ? 'Try clearing your search or switching back to All.'
+                    : filter.type === 'upcoming'
+                    ? 'Add a due date in Quick Capture or any note editor (e.g., "tomorrow 9am") to see it here.'
                     : filter.type === 'all' || filter.type === 'folder'
                     ? 'Drop a thought, URL, code snippet, or file in the capture bar above — Gemini will auto-sort it into folders and subfolders.'
                     : 'Notes you move here will appear in this view.'}
@@ -1586,9 +2073,14 @@ export default function App() {
                           key={note.id}
                           note={note}
                           viewMode={settings.viewMode}
+                          isVaultLocked={isVaultLocked}
+                          onDecryptAttachmentBlob={decryptAttachmentForPreview}
+                          selectionMode={selectedNoteIds.size > 0}
+                          selected={selectedNoteIds.has(note.id)}
+                          onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : undefined}
                           onOpen={(n) => setEditingNoteId(n.id)}
                           onTogglePin={handleTogglePin}
-                          onToggleLock={handleToggleLock}
+                          onToggleLock={(id) => void handleToggleLock(id)}
                           onToggleArchive={handleToggleArchive}
                           onMoveToTrash={handleMoveToTrash}
                           onRestoreFromTrash={handleRestoreFromTrash}
@@ -1616,9 +2108,14 @@ export default function App() {
                           key={note.id}
                           note={note}
                           viewMode={settings.viewMode}
+                          isVaultLocked={isVaultLocked}
+                          onDecryptAttachmentBlob={decryptAttachmentForPreview}
+                          selectionMode={selectedNoteIds.size > 0}
+                          selected={selectedNoteIds.has(note.id)}
+                          onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : undefined}
                           onOpen={(n) => setEditingNoteId(n.id)}
                           onTogglePin={handleTogglePin}
-                          onToggleLock={handleToggleLock}
+                          onToggleLock={(id) => void handleToggleLock(id)}
                           onToggleArchive={handleToggleArchive}
                           onMoveToTrash={handleMoveToTrash}
                           onRestoreFromTrash={handleRestoreFromTrash}
@@ -1638,15 +2135,155 @@ export default function App() {
         </main>
       </div>
 
+      {/* Multi-select Batch Action Bar (M10) */}
+      {selectedNoteIds.size > 0 && (
+        <div
+          role="region"
+          aria-label="Batch note actions"
+          className="no-print fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[96vw] max-w-4xl rounded-2xl border border-slate-300 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+            <CheckSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span className="tabular-nums">{selectedNoteIds.size} selected</span>
+            <button
+              type="button"
+              onClick={() => setSelectedNoteIds(new Set(filteredNotes.map((n) => n.id)))}
+              className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+            >
+              All
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center gap-1">
+              <select
+                aria-label="Batch destination folder"
+                value={batchFolderTarget}
+                onChange={(e) => setBatchFolderTarget(e.target.value)}
+                className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 text-xs"
+              >
+                {sortedFolderNames.map((f) => (
+                  <option key={f} value={f}>
+                    {f}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleBatchMoveFolder}
+                className="h-8 px-2.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold"
+              >
+                Move
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleBatchAddTag();
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={batchTagInput}
+                onChange={(e) => setBatchTagInput(e.target.value)}
+                placeholder="#tag"
+                className="h-8 w-20 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 text-xs"
+              />
+              <button
+                type="submit"
+                title="Add tag to selected"
+                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Tag className="w-3.5 h-3.5" />
+                Tag
+              </button>
+              <button
+                type="button"
+                onClick={handleBatchRemoveTag}
+                title="Remove tag from selected"
+                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <MinusCircle className="w-3.5 h-3.5" />
+                Untag
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={handleBatchAutoClean}
+              title="Auto-Clean selected unlocked notes"
+              className="h-8 px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-xs font-semibold text-blue-700 dark:text-blue-300 inline-flex items-center gap-1 hover:bg-blue-100 dark:hover:bg-blue-950/70"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              Clean
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchMerge}
+              title="Merge selected unlocked notes into one"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <GitMerge className="w-3.5 h-3.5" />
+              Merge
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleBatchLock(true)}
+              title="Lock selected notes"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              Lock
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchArchive}
+              title="Archive selected notes"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Archive className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchTrash}
+              title="Move selected to Trash"
+              className="h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-900 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectedNoteIds(new Set())}
+              aria-label="Clear selection"
+              className="h-8 px-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {editingNote && (
         <NoteEditorModal
           note={editingNote}
-          allNotes={notes}
+          allNotes={resolvedNotes}
           folders={folders}
           autoRunFormatOnAppend={settings.autoRunFormatOnAppend}
           proxyPin={settings.proxyPin}
+          isVaultLocked={isVaultLocked}
+          onUnlockVault={handleUnlockVault}
+          onDecryptAttachmentBlob={decryptAttachmentForPreview}
+          onEnsureReminderPermission={ensureNotificationPermission}
           onClose={() => setEditingNoteId(null)}
-          onSave={handleSaveNote}
+          onSave={(id, updates, reason) => void handleSaveNote(id, updates, reason)}
+          onAttachFilesToNote={handleAttachFilesToNote}
           onRestoreVersion={handleRestoreVersion}
           onToggleArchive={handleToggleArchive}
           onMoveToTrash={handleMoveToTrash}
@@ -1655,28 +2292,95 @@ export default function App() {
         />
       )}
 
+      <CommandPalette
+        open={paletteOpen}
+        notes={resolvedNotes}
+        folders={folders}
+        isDarkActive={isDarkActive}
+        hasDriveToken={Boolean(driveToken)}
+        isVaultConfigured={isVaultConfigured}
+        isVaultLocked={isVaultLocked}
+        onClose={() => setPaletteOpen(false)}
+        onFocusCapture={() => setCaptureFocusSignal((n) => n + 1)}
+        onOpenNote={(n) => setEditingNoteId(n.id)}
+        onSelectFolder={(f) => setFilter({ type: 'folder', folder: f })}
+        onSelectTag={(t) => setFilter({ type: 'tag', tag: t })}
+        onViewUpcoming={() => setFilter({ type: 'upcoming' })}
+        onAutoSortInbox={() => void handleAutoSortInbox(resolvedNotes)}
+        onOpenSmartOrganize={() => void handleOpenSmartOrganize()}
+        onOpenAutoClean={() => {
+          setAutoCleanSelectedIds(undefined);
+          setAutoCleanOpen(true);
+        }}
+        onOpenImportModal={() => setImportModalOpen(true)}
+        onExportZip={() => void handleExportZip()}
+        onSyncNow={() => void runDriveSync(false)}
+        onToggleTheme={() =>
+          setSettings((prev) => ({ ...prev, theme: isDarkActive ? 'light' : 'dark' }))
+        }
+        onLockVault={handleLockVault}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onPushBridge={() => void handlePushBridge()}
+      />
+
       <SmartOrganizeModal
         open={organizeOpen}
         loading={organizeLoading}
         plan={organizePlan}
-        notes={notes}
+        notes={resolvedNotes}
         error={organizeError}
+        onRetry={() => void handleOpenSmartOrganize()}
         onClose={() => setOrganizeOpen(false)}
         onApply={handleApplySmartOrganize}
+      />
+
+      <AutoCleanModal
+        open={autoCleanOpen}
+        notes={resolvedNotes}
+        folders={folders}
+        activeFolderFilter={filter.type === 'folder' ? filter.folder : undefined}
+        initialSelectedNoteIds={autoCleanSelectedIds}
+        proxyPin={settings.proxyPin}
+        onClose={() => {
+          setAutoCleanOpen(false);
+          setAutoCleanSelectedIds(undefined);
+        }}
+        onApply={handleApplyAutoClean}
       />
 
       <SettingsModal
         open={settingsOpen}
         settings={settings}
+        notes={notes}
+        purgedIds={purgedIds}
         user={googleUser}
         hasDriveToken={Boolean(driveToken)}
         syncing={syncing}
+        isVaultLocked={isVaultLocked}
+        syncConflicts={syncConflicts}
+        syncOutbox={syncOutbox}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={(partial) => setSettings((prev) => ({ ...prev, ...partial }))}
         onSignInGoogle={() => void handleSignInGoogle()}
         onSignOutGoogle={handleSignOutGoogle}
         onSyncNow={() => void runDriveSync(false)}
+        onFlushOutbox={() => void flushOutboxNow()}
+        onResolveConflict={handleResolveConflict}
+        onDismissConflict={(id) =>
+          setSyncConflicts((prev) => prev.filter((c) => c.id !== id))
+        }
+        onSetupVault={handleSetupVault}
+        onUnlockVault={handleUnlockVault}
+        onGenerateRecoveryKit={handleGenerateRecoveryKit}
+        onUnlockWithRecovery={handleUnlockWithRecovery}
+        onLockVault={handleLockVault}
+        onDisableVault={handleDisableVault}
+        onPushBridge={handlePushBridge}
+        onPullBridge={() => handlePullBridge(false)}
         onExportBackup={handleExportBackup}
+        onExportZip={handleExportZip}
+        onCleanupStorage={handleCleanupStorage}
+        onNotify={notify}
       />
 
       <ImportModal
@@ -1695,18 +2399,33 @@ export default function App() {
         onCancel={() => setConfirmState(null)}
       />
 
-      <OfflineIndicator />
+      <div className="no-print">
+        <OfflineIndicator />
+      </div>
 
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg transition-transform ${
+          className={`no-print fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg transition-transform flex items-center gap-3 ${
             toast.tone === 'error'
               ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 text-rose-900 dark:text-rose-200'
               : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100'
           }`}
         >
-          {toast.message}
+          <span className="flex-1">{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toast.onAction;
+                setToast(null);
+                fn?.();
+              }}
+              className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-semibold hover:opacity-90"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

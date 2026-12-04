@@ -25,9 +25,9 @@ const note = (overrides: Partial<Note> = {}): Note => ({
 
 describe('advanced workspace primitives', () => {
   it('converts plain text to checklist and back without dropping blank lines', () => {
-    const raw = 'First\\n\\n  Second\\n- [x] Third';
-    expect(textToChecklist(raw)).toBe('- [ ] First\\n\\n  - [ ] Second\\n- [x] Third');
-    expect(checklistToText(textToChecklist(raw))).toBe('First\\n\\n  Second\\n✓ Third');
+    const raw = 'First\n\n  Second\n- [x] Third';
+    expect(textToChecklist(raw)).toBe('- [ ] First\n\n  - [ ] Second\n- [x] Third');
+    expect(checklistToText(textToChecklist(raw))).toBe('First\n\n  Second\n✓ Third');
   });
 
   it('detects duplicate checklist items case-insensitively and ignores whitespace', () => {
@@ -36,7 +36,7 @@ describe('advanced workspace primitives', () => {
   });
 
   it('indents and outdents checklist lines safely', () => {
-    expect(indentChecklistLine('- [ ] Parent\\n- [ ] Child', 1, 1)).toBe('- [ ] Parent\\n  - [ ] Child');
+    expect(indentChecklistLine('- [ ] Parent\n- [ ] Child', 1, 1)).toBe('- [ ] Parent\n  - [ ] Child');
     expect(indentChecklistLine('  - [ ] Child', 0, -1)).toBe('- [ ] Child');
   });
 

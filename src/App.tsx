@@ -1527,6 +1527,29 @@ export default function App() {
     setAutoCleanOpen(true);
   };
 
+  const handleBatchExportMarkdown = async () => {
+    const selected = notesRef.current.filter((note) => selectedNoteIds.has(note.id));
+    if (!selected.length) return;
+    try {
+      const archive = await exportWorkspaceZipArchive({
+        notes: selected,
+        folders: Array.from(new Set(selected.map((note) => note.folder || 'Inbox'))),
+        purgedNoteIds: {},
+      });
+      const url = URL.createObjectURL(archive.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'dropkeep-selected-notes-' + new Date().toISOString().slice(0, 10) + '.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      notify('Exported ' + archive.exportedNotes + ' selected notes and ' + archive.exportedAttachments + ' attachments.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Selected-note export failed.', 'error');
+    }
+  };
+
   const handleBatchMerge = () => {
     if (selectedNoteIds.size < 2) {
       notify('Select at least 2 notes to merge.', 'error');
@@ -2552,6 +2575,15 @@ export default function App() {
             >
               <Wand2 className="w-3.5 h-3.5" />
               Clean
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleBatchExportMarkdown()}
+              title="Export selected notes as Markdown files"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Export .md
             </button>
 
             <button

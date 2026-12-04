@@ -10,6 +10,16 @@ export interface Attachment {
   extractedText?: string;
   caption?: string;
   isEncrypted?: boolean;
+  /** Never serialize this note into a cloud sync payload. */
+  isLocalOnly?: boolean;
+  /** Optional custom CSS-compatible background token or hex color. */
+  background?: string;
+  /** Reusable template identifier, when instantiated from a template. */
+  templateId?: string;
+  /** Location metadata only; geofence monitoring requires explicit platform permission. */
+  reminderLocation?: { latitude: number; longitude: number; radiusMeters: number; label?: string };
+  /** Timestamp-aligned voice transcript segments. */
+  transcriptSegments?: TranscriptSegment[];
   createdAt: number;
 }
 
@@ -37,6 +47,13 @@ export interface EncryptedPayload {
 }
 
 export type NoteRecurrence = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+
+export interface TranscriptSegment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
 
 export interface Note {
   id: string;

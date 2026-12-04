@@ -71,7 +71,7 @@ import {
   type NoteTypeFilter,
 } from './lib/folders';
 import { importNotesFromAnyApp, type ImportSourceFormat } from './lib/noteImporters';
-import { exportWorkspaceZipArchive } from './lib/workspaceExporter';
+import { buildStandaloneHtmlWorkspace, exportWorkspaceZipArchive } from './lib/workspaceExporter';
 import { parseSearchQuery, searchNotesHybrid } from './lib/searchEngine';
 import { useWorkspaceStore } from './hooks/useWorkspaceStore';
 import { ENCRYPTED_PLACEHOLDER, useSacredVault } from './hooks/useSacredVault';
@@ -1527,6 +1527,21 @@ export default function App() {
     setAutoCleanOpen(true);
   };
 
+  const handleBatchExportPdf = () => {
+    const selected = notesRef.current.filter((note) => selectedNoteIds.has(note.id));
+    if (!selected.length) return;
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      notify('Allow pop-ups to print selected notes as PDF.', 'error');
+      return;
+    }
+    printWindow.document.open();
+    printWindow.document.write(buildStandaloneHtmlWorkspace(selected));
+    printWindow.document.close();
+    printWindow.focus();
+    window.setTimeout(() => printWindow.print(), 250);
+  };
+
   const handleBatchExportMarkdown = async () => {
     const selected = notesRef.current.filter((note) => selectedNoteIds.has(note.id));
     if (!selected.length) return;
@@ -2575,6 +2590,15 @@ export default function App() {
             >
               <Wand2 className="w-3.5 h-3.5" />
               Clean
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchExportPdf}
+              title="Print selected notes or save them as PDF"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Export PDF
             </button>
 
             <button

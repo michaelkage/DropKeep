@@ -1926,7 +1926,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                           <AttachmentItem
                             key={att.id}
                             attachment={att}
-                            transcriptSegments={note.transcriptSegments?.filter((segment) => segment.attachmentId === undefined || segment.attachmentId === att.id)}
+                            transcriptSegments={note.transcriptSegments}
                             isVaultLocked={isVaultLocked}
                             onDecryptBlob={onDecryptAttachmentBlob}
                             onTranscribeAudio={

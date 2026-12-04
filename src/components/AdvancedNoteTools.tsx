@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { loadNoteTemplates, saveNoteTemplate, type NoteTemplate } from '../lib/templateStore';
 import { checklistToText, findChecklistDuplicate, findTextMatches, replaceText, textToChecklist } from '../lib/advancedWorkspace';
 
 interface Props {
@@ -7,15 +8,27 @@ interface Props {
   localOnly: boolean;
   onLocalOnlyChange: (value: boolean) => void;
   disabled?: boolean;
+  title: string;
+  onApplyTemplate: (title: string, content: string) => void;
 }
 
-export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, disabled = false }) => {
+export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, localOnly, onLocalOnlyChange, title, onApplyTemplate, disabled = false }) => {
   const [find, setFind] = useState('');
   const [replacement, setReplacement] = useState('');
   const [candidate, setCandidate] = useState('');
   const [duplicatePrompt, setDuplicatePrompt] = useState<string | null>(null);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [showFind, setShowFind] = useState(false);
+  const [templates, setTemplates] = useState<NoteTemplate[]>([]);
+  const [templateBusy, setTemplateBusy] = useState(false);
+  useEffect(() => { let active = true; void loadNoteTemplates().then((items) => { if (active) setTemplates(items); }); return () => { active = false; }; }, []);
+  const handleSaveTemplate = async () => {
+    const name = window.prompt('Template name', title.trim() || 'Reusable note');
+    if (!name?.trim()) return;
+    setTemplateBusy(true);
+    try { await saveNoteTemplate({ id: 'draft', title, content, folder: 'Inbox', tags: [], color: 'default', isPinned: false, isArchived: false, isLocked: false, attachments: [], relatedNoteIds: [], history: [], createdAt: Date.now(), updatedAt: Date.now() }, name); setTemplates(await loadNoteTemplates()); }
+    finally { setTemplateBusy(false); }
+  };
   const matches = useMemo(() => findTextMatches(content, find, caseSensitive), [content, find, caseSensitive]);
   const convert = () => {
     const isChecklist = content.split('\n').some((line) => /^\s*-\s+\[[ xX]\]\s+/.test(line));
@@ -48,6 +61,19 @@ export const AdvancedNoteTools: React.FC<Props> = ({ content, onContentChange, l
         <button type="button" disabled={disabled} onClick={() => setShowFind((value) => !value)} className="min-h-9 rounded-lg border px-3 text-xs font-medium">
           Find & Replace
         </button>
+        <button type="button" disabled={disabled || templateBusy} onClick={() => void handleSaveTemplate()} className="min-h-9 rounded-lg border px-3 text-xs font-medium">
+          {templateBusy ? 'Saving…' : 'Save template'}
+        </button>
+        {templates.length > 0 && (
+          <select aria-label="Apply a saved template" defaultValue="" disabled={disabled} onChange={(event) => {
+            const template = templates.find((item) => item.id === event.target.value);
+            if (template) onApplyTemplate(template.title, template.content);
+            event.currentTarget.value = '';
+          }} className="min-h-9 max-w-40 rounded-lg border bg-transparent px-2 text-xs">
+            <option value="">Templates…</option>
+            {templates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}
+          </select>
+        )}
         <label className="ml-auto inline-flex min-h-9 items-center gap-2 text-xs font-medium">
           <input type="checkbox" checked={localOnly} disabled={disabled} onChange={(event) => onLocalOnlyChange(event.target.checked)} />
           Local-only (never sync)

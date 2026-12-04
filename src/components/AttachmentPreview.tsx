@@ -40,6 +40,7 @@ export const AttachmentItem: React.FC<AttachmentItemProps> = ({
   isVaultLocked = false,
   onDecryptBlob,
   onTranscribeAudio,
+  transcriptSegments = [],
 }) => {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);

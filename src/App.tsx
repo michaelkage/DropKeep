@@ -92,6 +92,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ConfirmModal } from './components/ConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { duplicateNote } from './lib/advancedWorkspace';
 import { AgendaView } from './components/AgendaView';
 
 function makeVersion(note: Note, reason: NoteVersion['reason']): NoteVersion {
@@ -1132,6 +1133,18 @@ export default function App() {
         });
       },
     });
+  };
+
+  const handleDuplicateNote = (note: Note) => {
+    if (note.isLocked || note.isEncrypted) {
+      notify('Unlock encrypted notes before duplicating them.', 'error');
+      return;
+    }
+    pushUndoSnapshot('Duplicate note');
+    const copy = duplicateNote(note);
+    setNotes((prev) => [...prev, copy]);
+    setEditingNoteId(copy.id);
+    notify('Note duplicated.');
   };
 
   const handleCopyNote = async (note: Note) => {
@@ -2619,6 +2632,7 @@ export default function App() {
           onCompleteRecurring={completeRecurringReminder}
           onClose={() => setEditingNoteId(null)}
           onSave={(id, updates, reason) => void handleSaveNote(id, updates, reason)}
+          onDuplicateNote={handleDuplicateNote}
           onAttachFilesToNote={handleAttachFilesToNote}
           onRestoreVersion={handleRestoreVersion}
           onToggleArchive={handleToggleArchive}

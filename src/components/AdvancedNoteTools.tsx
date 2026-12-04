@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { checklistToText, findChecklistDuplicate, findTextMatches, indentChecklistLine, replaceText, textToChecklist } from '../lib/advancedWorkspace';
+import { checklistToText, findChecklistDuplicate, findTextMatches, replaceText, textToChecklist } from '../lib/advancedWorkspace';
 
 interface Props {
   content: string;

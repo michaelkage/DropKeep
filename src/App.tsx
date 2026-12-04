@@ -382,7 +382,7 @@ export default function App() {
   const lastRetentionCheckRef = useRef<string>('');
   useEffect(() => {
     if (!hydrated) return;
-    const days = settings.trashRetentionDays ?? 30;
+    const days = settings.trashRetentionDays ?? 7;
     if (!days || days <= 0) return;
     const checkKey = `${days}`;
     if (lastRetentionCheckRef.current === checkKey && notesRef.current.every((n) => !n.deletedAt || n.deletedAt + days * 86_400_000 >= Date.now())) {
@@ -2412,7 +2412,7 @@ export default function App() {
                       highlightTerms={highlightTerms}
                       onSnoozeReminder={snoozeNoteReminder}
                       onCompleteRecurring={completeRecurringReminder}
-                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                      trashRetentionDays={settings.trashRetentionDays ?? 7}
                     />
                   </section>
                 )}
@@ -2446,7 +2446,7 @@ export default function App() {
                       highlightTerms={highlightTerms}
                       onSnoozeReminder={snoozeNoteReminder}
                       onCompleteRecurring={completeRecurringReminder}
-                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                      trashRetentionDays={settings.trashRetentionDays ?? 7}
                     />
                   </section>
                 )}

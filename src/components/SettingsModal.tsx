@@ -996,7 +996,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <select
                 id="trash-retention-select"
-                value={settings.trashRetentionDays ?? 30}
+                value={settings.trashRetentionDays ?? 7}
                 onChange={(e) =>
                   onUpdateSettings({
                     trashRetentionDays: Number(e.target.value) as 0 | 7 | 30 | 90,

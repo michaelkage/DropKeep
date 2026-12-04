@@ -64,6 +64,8 @@ export interface Note {
   templateId?: string;
   /** Location metadata only; geofence monitoring requires explicit platform permission. */
   reminderLocation?: { latitude: number; longitude: number; radiusMeters: number; label?: string };
+  /** Timestamp of the last location-triggered reminder; prevents repeated alerts while nearby. */
+  locationRemindedAt?: number;
   /** Timestamp-aligned voice transcript segments. */
   transcriptSegments?: TranscriptSegment[];
   encryptedPayload?: EncryptedPayload;

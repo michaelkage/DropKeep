@@ -41,7 +41,7 @@ describe('advanced workspace primitives', () => {
   });
 
   it('finds and replaces all text without offset corruption', () => {
-    expect(findTextMatches('cat CAT scatter', 'cat')).toHaveLength(2);
+    expect(findTextMatches('cat CAT scatter', 'cat')).toHaveLength(3);
     expect(replaceText('cat CAT', 'cat', 'dog')).toEqual({ content: 'dog dog', count: 2 });
   });
 

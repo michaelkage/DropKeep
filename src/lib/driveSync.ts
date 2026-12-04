@@ -534,11 +534,13 @@ export async function flushOutboxItems(params: {
       params.getLocalBlob
     ) {
       try {
+        const targetNote = params.notes?.find((n) => n.id === item.noteId);
+        // Do not upload orphaned or Local-Only attachments through a stale outbox entry.
+        if (!targetNote || targetNote.isLocalOnly) continue;
         const rawBlob = await params.getLocalBlob(item.blobKey);
         if (!rawBlob) continue; // Local blob was already removed
         if (!syncFolderId) syncFolderId = await ensureSyncFolder(params.token);
 
-        const targetNote = params.notes?.find((n) => n.id === item.noteId);
         let uploadBlob = rawBlob;
         if (targetNote?.isEncrypted && params.vaultPassphrase) {
           const rawBytes = new Uint8Array(await rawBlob.arrayBuffer());

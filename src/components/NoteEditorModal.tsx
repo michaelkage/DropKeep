@@ -1164,7 +1164,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               <>
                 <button
                   type="button"
-                  disabled={isCipherLocked}
+                  disabled={isCipherLocked || isLocked}
                   onClick={() => onDuplicateNote(note)}
                   title="Duplicate note"
                   aria-label="Duplicate note"

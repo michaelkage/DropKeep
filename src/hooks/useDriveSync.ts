@@ -4,6 +4,7 @@ import type {
   AppSettings,
   FolderItem,
   Note,
+  QuarantinedRecord,
   SyncConflictRecord,
   SyncOutboxItem,
 } from '../types/note';
@@ -42,6 +43,7 @@ interface UseDriveSyncParams {
   setSyncOutbox: Dispatch<SetStateAction<SyncOutboxItem[]>>;
   setSyncConflicts: Dispatch<SetStateAction<SyncConflictRecord[]>>;
   setDecryptedContents: Dispatch<SetStateAction<Record<string, string>>>;
+  onQuarantineRecords?: (records: QuarantinedRecord[]) => void;
   onRequestConfirm: (state: {
     title: string;
     description: string;
@@ -72,12 +74,18 @@ export function useDriveSync({
   setSyncOutbox,
   setSyncConflicts,
   setDecryptedContents,
+  onQuarantineRecords,
   onRequestConfirm,
   notify,
 }: UseDriveSyncParams) {
   const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(null);
   const [driveToken, setDriveToken] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<{
+    stage: string;
+    completed: number;
+    total: number;
+  } | null>(null);
 
   const syncInFlightRef = useRef(false);
   const backoffTimerRef = useRef<number | null>(null);
@@ -195,15 +203,20 @@ export function useDriveSync({
           localPurgedIds: purgedRef.current,
           lastSyncedAt: settingsRef.current.lastSyncedAt || 0,
           lastSyncedSnapshotHash: settingsRef.current.lastSyncedSnapshotHash,
+          lastRemoteModifiedTime: settingsRef.current.lastRemoteModifiedTime,
           vaultPassphrase: vaultPassRef.current,
           vaultSalt: settingsRef.current.vaultSalt,
           getLocalBlob: getAttachmentBlob,
           saveLocalBlob: saveAttachmentBlob,
+          onSyncProgress: (stage, completed, total) => setSyncProgress({ stage, completed, total }),
         });
 
         setNotes(result.mergedNotes);
         setFolders(result.mergedFolders);
         setPurgedIds(result.mergedPurgedIds);
+        if (result.quarantinedRecords.length > 0) {
+          onQuarantineRecords?.(result.quarantinedRecords);
+        }
         if (result.newOutboxItems.length > 0) {
           setSyncOutbox((prev) => [...prev, ...result.newOutboxItems]);
         }
@@ -218,6 +231,7 @@ export function useDriveSync({
           ...prev,
           lastSyncedAt: result.syncedAt,
           lastSyncedSnapshotHash: result.snapshotHash,
+          ...(result.remoteModifiedTime ? { lastRemoteModifiedTime: result.remoteModifiedTime } : {}),
         }));
         syncFailuresRef.current = 0;
 
@@ -264,6 +278,7 @@ export function useDriveSync({
       } finally {
         syncInFlightRef.current = false;
         setSyncing(false);
+        setSyncProgress(null);
       }
     },
     [
@@ -272,6 +287,7 @@ export function useDriveSync({
       googleUser,
       notesRef,
       notify,
+      onQuarantineRecords,
       outboxRef,
       purgedRef,
       registerBackgroundSync,
@@ -472,6 +488,7 @@ export function useDriveSync({
     googleUser,
     driveToken,
     syncing,
+    syncProgress,
     runDriveSync,
     flushOutboxNow,
     handleSignInGoogle,

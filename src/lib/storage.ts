@@ -6,11 +6,13 @@ import type {
   Note,
   NoteVersion,
   OfflineAiTask,
+  QuarantinedRecord,
   ShareTargetPayload,
   StorageDiagnostics,
   SyncConflictRecord,
   SyncOutboxItem,
 } from '../types/note';
+import { validateAndSanitizeNote, validateFolderItem } from './schemaMigration';
 
 // Legacy v1 keys (migrated automatically to partitioned v2 stores)
 const LEGACY_NOTES_KEY = 'dropkeep-notes-v1';
@@ -30,6 +32,7 @@ const OUTBOX_KEY = 'dk:sync-outbox-v1';
 const CONFLICTS_KEY = 'dk:sync-conflicts-v1';
 const BACKFILL_CHECKPOINT_KEY = 'dk:backfill-checkpoint-v1';
 const OFFLINE_AI_QUEUE_KEY = 'dk:offline-ai-queue-v1';
+const QUARANTINE_KEY = 'dk:quarantine-v1';
 const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 interface StoredEmbedRecord {
@@ -54,12 +57,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
   proxyPin: '',
   customGisClientId: '',
   theme: 'system',
+  autoLockMinutes: 15,
+  trashRetentionDays: 30,
+  savedViews: [],
+  readerFontScale: 'default',
+  readerMeasure: 'comfortable',
 };
 
 // In-memory fingerprint cache so saving notes only writes dirty partitions
 const metaDigestCache = new Map<string, string>();
 const historyDigestCache = new Map<string, string>();
 const embedDigestCache = new Map<string, string>();
+const lazyUnloadedHistoryIds = new Set<string>();
 let knownIdsCache: string[] | null = null;
 
 function splitNotePartitions(note: Note): {
@@ -88,13 +97,16 @@ async function writeNotePartitions(note: Note): Promise<void> {
   }
 
   const histDigest = `${history.length}:${history[0]?.id || ''}:${history[0]?.timestamp || 0}`;
-  if (historyDigestCache.get(note.id) !== histDigest) {
-    if (history.length > 0) {
-      await set(`${NOTE_HISTORY_PREFIX}${note.id}`, history);
-    } else {
-      await del(`${NOTE_HISTORY_PREFIX}${note.id}`);
+  if (!(lazyUnloadedHistoryIds.has(note.id) && history.length === 0)) {
+    if (historyDigestCache.get(note.id) !== histDigest) {
+      if (history.length > 0) {
+        await set(`${NOTE_HISTORY_PREFIX}${note.id}`, history);
+        lazyUnloadedHistoryIds.delete(note.id);
+      } else {
+        await del(`${NOTE_HISTORY_PREFIX}${note.id}`);
+      }
+      historyDigestCache.set(note.id, histDigest);
     }
-    historyDigestCache.set(note.id, histDigest);
   }
 
   const embedDigest = embed ? `${embed.hash || ''}:${embed.embedding?.length || 0}` : 'none';
@@ -112,6 +124,7 @@ export async function deleteNotePartitions(noteId: string): Promise<void> {
   metaDigestCache.delete(noteId);
   historyDigestCache.delete(noteId);
   embedDigestCache.delete(noteId);
+  lazyUnloadedHistoryIds.delete(noteId);
   await Promise.all([
     del(`${NOTE_META_PREFIX}${noteId}`),
     del(`${NOTE_HISTORY_PREFIX}${noteId}`),
@@ -119,30 +132,73 @@ export async function deleteNotePartitions(noteId: string): Promise<void> {
   ]);
 }
 
-export async function loadNotes(): Promise<Note[]> {
+export async function loadNoteHistory(noteId: string): Promise<NoteVersion[]> {
+  const stored = await get<NoteVersion[]>(`${NOTE_HISTORY_PREFIX}${noteId}`);
+  const normalized = Array.isArray(stored) ? stored : [];
+  lazyUnloadedHistoryIds.delete(noteId);
+  historyDigestCache.set(
+    noteId,
+    `${normalized.length}:${normalized[0]?.id || ''}:${normalized[0]?.timestamp || 0}`
+  );
+  return normalized;
+}
+
+export async function loadQuarantinedRecords(): Promise<QuarantinedRecord[]> {
+  const stored = await get<QuarantinedRecord[]>(QUARANTINE_KEY);
+  return Array.isArray(stored) ? stored : [];
+}
+
+export async function saveQuarantinedRecords(records: QuarantinedRecord[]): Promise<void> {
+  await set(QUARANTINE_KEY, records.slice(0, 100));
+}
+
+export async function loadNotes(options?: { lazyHistory?: boolean }): Promise<Note[]> {
+  const lazyHistory = Boolean(options?.lazyHistory);
   const indexedIds = await get<string[]>(NOTE_IDS_KEY);
   if (Array.isArray(indexedIds)) {
     knownIdsCache = indexedIds;
+    const quarantineAdditions: QuarantinedRecord[] = [];
     const loaded = await Promise.all(
       indexedIds.map(async (id) => {
         const [meta, history, embed] = await Promise.all([
           get<Omit<Note, 'history' | 'embedding'>>(`${NOTE_META_PREFIX}${id}`),
-          get<NoteVersion[]>(`${NOTE_HISTORY_PREFIX}${id}`),
+          lazyHistory
+            ? Promise.resolve<NoteVersion[] | undefined>(undefined)
+            : get<NoteVersion[]>(`${NOTE_HISTORY_PREFIX}${id}`),
           get<StoredEmbedRecord>(`${NOTE_EMBED_PREFIX}${id}`),
         ]);
         if (!meta) return null;
-        const note: Note = {
+        const sanitized = validateAndSanitizeNote({
           ...meta,
-          history: Array.isArray(history) ? history : [],
+          history: lazyHistory ? [] : Array.isArray(history) ? history : [],
           embedding: embed?.embedding,
           embeddingTextHash: embed?.hash || meta.embeddingTextHash,
-        };
+        });
+        if (!sanitized.ok) {
+          quarantineAdditions.push({
+            id: `q-idb-${Date.now()}-${id}`,
+            entity: 'note',
+            reason: sanitized.reason,
+            rawPreview: sanitized.rawPreview,
+            quarantinedAt: Date.now(),
+          });
+          await deleteNotePartitions(id);
+          return null;
+        }
+        const note = sanitized.note;
+        if (lazyHistory) {
+          lazyUnloadedHistoryIds.add(id);
+        } else {
+          lazyUnloadedHistoryIds.delete(id);
+        }
         const parts = splitNotePartitions(note);
         metaDigestCache.set(id, JSON.stringify(parts.meta));
-        historyDigestCache.set(
-          id,
-          `${parts.history.length}:${parts.history[0]?.id || ''}:${parts.history[0]?.timestamp || 0}`
-        );
+        if (!lazyHistory) {
+          historyDigestCache.set(
+            id,
+            `${parts.history.length}:${parts.history[0]?.id || ''}:${parts.history[0]?.timestamp || 0}`
+          );
+        }
         embedDigestCache.set(
           id,
           parts.embed ? `${parts.embed.hash || ''}:${parts.embed.embedding?.length || 0}` : 'none'
@@ -150,15 +206,38 @@ export async function loadNotes(): Promise<Note[]> {
         return note;
       })
     );
+    if (quarantineAdditions.length > 0) {
+      const existingQ = await loadQuarantinedRecords();
+      await saveQuarantinedRecords([...quarantineAdditions, ...existingQ]);
+    }
     return loaded.filter((n): n is Note => Boolean(n));
   }
 
   // Migrate legacy monolithic dropkeep-notes-v1 store cleanly into partitioned keys
-  const legacy = await get<Note[]>(LEGACY_NOTES_KEY);
+  const legacy = await get<unknown[]>(LEGACY_NOTES_KEY);
   if (Array.isArray(legacy) && legacy.length > 0) {
-    await saveNotes(legacy);
+    const cleanLegacy: Note[] = [];
+    const quarantineAdditions: QuarantinedRecord[] = [];
+    for (let i = 0; i < legacy.length; i++) {
+      const res = validateAndSanitizeNote(legacy[i]);
+      if (res.ok) cleanLegacy.push(res.note);
+      else {
+        quarantineAdditions.push({
+          id: `q-legacy-${Date.now()}-${i}`,
+          entity: 'note',
+          reason: res.reason,
+          rawPreview: res.rawPreview,
+          quarantinedAt: Date.now(),
+        });
+      }
+    }
+    if (quarantineAdditions.length > 0) {
+      const existingQ = await loadQuarantinedRecords();
+      await saveQuarantinedRecords([...quarantineAdditions, ...existingQ]);
+    }
+    await saveNotes(cleanLegacy);
     await del(LEGACY_NOTES_KEY);
-    return legacy;
+    return cleanLegacy;
   }
 
   await set(NOTE_IDS_KEY, []);
@@ -186,15 +265,26 @@ export async function saveNotes(notes: Note[]): Promise<void> {
 }
 
 export async function loadFolders(): Promise<FolderItem[]> {
-  const stored = await get<FolderItem[]>(FOLDERS_KEY);
+  const stored = await get<unknown[]>(FOLDERS_KEY);
   if (Array.isArray(stored) && stored.length > 0) {
-    return stored;
+    const valid: FolderItem[] = [];
+    for (const item of stored) {
+      const res = validateFolderItem(item);
+      if (res.ok) valid.push(res.folder);
+    }
+    if (valid.length > 0) return valid;
   }
-  const legacy = await get<FolderItem[]>(LEGACY_FOLDERS_KEY);
+  const legacy = await get<unknown[]>(LEGACY_FOLDERS_KEY);
   if (Array.isArray(legacy) && legacy.length > 0) {
-    await set(FOLDERS_KEY, legacy);
+    const valid: FolderItem[] = [];
+    for (const item of legacy) {
+      const res = validateFolderItem(item);
+      if (res.ok) valid.push(res.folder);
+    }
+    const resolved = valid.length > 0 ? valid : DEFAULT_FOLDERS;
+    await set(FOLDERS_KEY, resolved);
     await del(LEGACY_FOLDERS_KEY);
-    return legacy;
+    return resolved;
   }
   await set(FOLDERS_KEY, DEFAULT_FOLDERS);
   return DEFAULT_FOLDERS;

@@ -16,6 +16,8 @@ interface UseKeyboardShortcutsParams {
   setImportModalOpen: Dispatch<SetStateAction<boolean>>;
   settingsOpen: boolean;
   setSettingsOpen: Dispatch<SetStateAction<boolean>>;
+  graphOpen?: boolean;
+  setGraphOpen?: Dispatch<SetStateAction<boolean>>;
   selectedCount: number;
   clearSelection: () => void;
   searchQuery: string;
@@ -23,6 +25,8 @@ interface UseKeyboardShortcutsParams {
   searchInputRef: MutableRefObject<HTMLInputElement | null>;
   onFocusCapture: () => void;
   onOpenReminderNote?: (noteId: string) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 export function useKeyboardShortcuts({
@@ -40,6 +44,8 @@ export function useKeyboardShortcuts({
   setImportModalOpen,
   settingsOpen,
   setSettingsOpen,
+  graphOpen = false,
+  setGraphOpen,
   selectedCount,
   clearSelection,
   searchQuery,
@@ -47,6 +53,8 @@ export function useKeyboardShortcuts({
   searchInputRef,
   onFocusCapture,
   onOpenReminderNote,
+  onUndo,
+  onRedo,
 }: UseKeyboardShortcutsParams) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -64,6 +72,25 @@ export function useKeyboardShortcuts({
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !isEditable && !editingNoteId) {
+        const key = e.key.toLowerCase();
+        if (key === 'z' && e.shiftKey && onRedo) {
+          e.preventDefault();
+          onRedo();
+          return;
+        }
+        if (key === 'y' && !e.shiftKey && onRedo) {
+          e.preventDefault();
+          onRedo();
+          return;
+        }
+        if (key === 'z' && !e.shiftKey && onUndo) {
+          e.preventDefault();
+          onUndo();
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (paletteOpen) {
           setPaletteOpen(false);
@@ -71,6 +98,8 @@ export function useKeyboardShortcuts({
           closeConfirm();
         } else if (editingNoteId) {
           setEditingNoteId(null);
+        } else if (graphOpen && setGraphOpen) {
+          setGraphOpen(false);
         } else if (autoCleanOpen) {
           setAutoCleanOpen(false);
         } else if (organizeOpen) {
@@ -107,6 +136,8 @@ export function useKeyboardShortcuts({
     closeConfirm,
     editingNoteId,
     setEditingNoteId,
+    graphOpen,
+    setGraphOpen,
     autoCleanOpen,
     setAutoCleanOpen,
     organizeOpen,
@@ -121,6 +152,8 @@ export function useKeyboardShortcuts({
     setSearchQuery,
     searchInputRef,
     onFocusCapture,
+    onUndo,
+    onRedo,
   ]);
 
   // Electron global shortcut & notification deep-link IPC listeners

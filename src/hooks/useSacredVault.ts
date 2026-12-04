@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { AppSettings, Attachment, Note, VaultRecoveryBundle } from '../types/note';
 import {
@@ -195,6 +195,116 @@ export function useSacredVault({
     notify('Sacred Vault locked; decrypted plaintext and attachment previews cleared from memory.');
   }, [notify]);
 
+  // M6: Auto-lock Sacred Vault after configurable inactivity period
+  useEffect(() => {
+    const idleMins = settings.autoLockMinutes ?? 15;
+    if (!vaultPassphrase || !idleMins || idleMins <= 0) return;
+
+    const timeoutMs = idleMins * 60_000;
+    let timer = window.setTimeout(() => {
+      handleLockVault();
+    }, timeoutMs);
+
+    let lastResetAt = Date.now();
+    const resetTimer = () => {
+      const now = Date.now();
+      if (now - lastResetAt < 2000) return;
+      lastResetAt = now;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        handleLockVault();
+      }, timeoutMs);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (Date.now() - lastResetAt >= timeoutMs) {
+          handleLockVault();
+        }
+      }
+    };
+
+    window.addEventListener('pointerdown', resetTimer, { passive: true });
+    window.addEventListener('keydown', resetTimer, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pointerdown', resetTimer);
+      window.removeEventListener('keydown', resetTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [vaultPassphrase, settings.autoLockMinutes, handleLockVault]);
+
+  // M6: Atomic Sacred Vault passphrase rotation (notes + attachment blobs + verifier)
+  const handleRotateVaultPassphrase = useCallback(
+    async (currentPassphrase: string, newPassphrase: string): Promise<boolean> => {
+      if (!settings.vaultVerifier) {
+        notify('Enable Sacred Vault before rotating the passphrase.', 'error');
+        return false;
+      }
+      const nextClean = newPassphrase.trim();
+      if (nextClean.length < 6) {
+        notify('New passphrase must be at least 6 characters.', 'error');
+        return false;
+      }
+      const valid = await verifyVaultPassphrase(currentPassphrase, settings.vaultVerifier);
+      if (!valid) {
+        notify('Current passphrase verification failed.', 'error');
+        return false;
+      }
+
+      const { vaultSalt: nextSalt, vaultVerifier: nextVerifier } = await createVaultVerifier(nextClean);
+      const nextDecrypted: Record<string, string> = {};
+      const now = Date.now();
+
+      const rotatedNotes = await Promise.all(
+        notesRef.current.map(async (n) => {
+          if (!n.isEncrypted || !n.encryptedPayload) return n;
+          const plain =
+            decryptedContents[n.id] ?? (await decryptVaultText(n.encryptedPayload, currentPassphrase));
+          const reEncryptedPayload = await encryptVaultText(plain, nextClean, nextSalt);
+          nextDecrypted[n.id] = plain;
+
+          const updatedAtts = await Promise.all(
+            (n.attachments || []).map(async (att) => {
+              if (!att.localBlobKey || !att.isEncrypted) return att;
+              const rawBlob = await getAttachmentBlob(att.localBlobKey);
+              if (!rawBlob) return att;
+              try {
+                const plainBlob = await decryptVaultBlob(rawBlob, currentPassphrase, att.mimeType);
+                const reEncryptedBlob = await encryptVaultBlob(plainBlob, nextClean, nextSalt);
+                await saveAttachmentBlob(att.localBlobKey, reEncryptedBlob);
+              } catch {
+                // Keep untouched if unreadable
+              }
+              return att;
+            })
+          );
+
+          return {
+            ...n,
+            content: ENCRYPTED_PLACEHOLDER,
+            encryptedPayload: reEncryptedPayload,
+            attachments: updatedAtts,
+            updatedAt: now,
+          };
+        })
+      );
+
+      setDecryptedContents(nextDecrypted);
+      setNotes(rotatedNotes);
+      setSettings((prev) => ({
+        ...prev,
+        vaultSalt: nextSalt,
+        vaultVerifier: nextVerifier,
+      }));
+      setVaultPassphrase(nextClean);
+      notify('Sacred Vault passphrase rotated across all encrypted notes and attachments.');
+      return true;
+    },
+    [decryptedContents, notesRef, notify, setNotes, setSettings, settings.vaultVerifier]
+  );
+
   const handleDisableVault = useCallback(async () => {
     if (!vaultPassphrase) {
       notify('Unlock the Sacred Vault first to decrypt notes.', 'error');
@@ -253,6 +363,7 @@ export function useSacredVault({
     encryptNoteAttachments,
     handleSetupVault,
     handleUnlockVault,
+    handleRotateVaultPassphrase,
     handleUnlockWithRecovery,
     handleGenerateRecoveryKit,
     handleLockVault,

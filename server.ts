@@ -5,26 +5,49 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { handleGeminiRequest } from './src/server/geminiHandlers';
+import { migrateWorkspacePayload } from './src/lib/schemaMigration';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const SERVER_STARTED_AT = Date.now();
 const SESSION_COOKIE_NAME = 'dropkeep_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSION_SECRET =
   process.env.DROPKEEP_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
-// Sliding-window per-IP rate limiter
+// Bounded TTL-evicting sliding-window per-IP rate limiter
 const rateBuckets = new Map<string, number[]>();
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 90;
+const MAX_RATE_BUCKETS = 2000;
+
+export function pruneRateBuckets(now = Date.now()): void {
+  for (const [k, timestamps] of rateBuckets.entries()) {
+    const active = timestamps.filter((ts) => now - ts < RATE_WINDOW_MS);
+    if (active.length === 0) {
+      rateBuckets.delete(k);
+    } else {
+      rateBuckets.set(k, active);
+    }
+  }
+  while (rateBuckets.size > MAX_RATE_BUCKETS) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (!oldestKey) break;
+    rateBuckets.delete(oldestKey);
+  }
+}
+
+setInterval(() => pruneRateBuckets(), 120_000).unref();
 
 function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
   const key = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
+  if (rateBuckets.size > MAX_RATE_BUCKETS - 50) {
+    pruneRateBuckets(now);
+  }
   const prev = rateBuckets.get(key) || [];
   const active = prev.filter((ts) => now - ts < RATE_WINDOW_MS);
   if (active.length >= RATE_MAX_REQUESTS) {
@@ -32,6 +55,7 @@ function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
     return;
   }
   active.push(now);
+  rateBuckets.delete(key);
   rateBuckets.set(key, active);
   next();
 }
@@ -128,8 +152,22 @@ function setSessionCookie(res: Response, value: string, maxAgeSec: number) {
   );
 }
 
-// Localhost/CLI Workspace Bridge storage path strictly pinned under workspace root
-const BRIDGE_DIR = path.resolve(__dirname, '.dropkeep');
+function bridgeCsrfMiddleware(req: Request, res: Response, next: NextFunction) {
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    !isOriginOrCustomHeaderValid(req)
+  ) {
+    res.status(403).json({ error: 'Cross-origin bridge mutation blocked.' });
+    return;
+  }
+  next();
+}
+
+// Localhost/CLI Workspace Bridge storage path (supports DROPKEEP_DATA_DIR override in packaged desktop app)
+const BRIDGE_DIR = process.env.DROPKEEP_DATA_DIR?.trim()
+  ? path.resolve(process.env.DROPKEEP_DATA_DIR.trim())
+  : path.resolve(__dirname, '.dropkeep');
 const BRIDGE_FILE = path.resolve(BRIDGE_DIR, 'workspace.json');
 const sseClients = new Set<Response>();
 let selfWriteIgnoreUntil = 0;
@@ -190,6 +228,31 @@ async function startServer() {
       pinRequired,
       sessionValid: !pinRequired || verifySessionToken(cookies[SESSION_COOKIE_NAME]),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+      desktopDataDir: Boolean(process.env.DROPKEEP_DATA_DIR?.trim()),
+    });
+  });
+
+  app.get('/api/desktop/diagnostics', verifyPinMiddleware, (_req, res) => {
+    let bridgeExists = false;
+    let noteCount = 0;
+    try {
+      bridgeExists = fs.existsSync(BRIDGE_FILE);
+      if (bridgeExists) {
+        const raw = JSON.parse(fs.readFileSync(BRIDGE_FILE, 'utf8')) as { notes?: unknown[] };
+        noteCount = Array.isArray(raw.notes) ? raw.notes.length : 0;
+      }
+    } catch {
+      bridgeExists = false;
+    }
+    res.json({
+      ok: true,
+      schemaVersion: 2,
+      bridgeExists,
+      noteCount,
+      sseClients: sseClients.size,
+      rateLimiterBuckets: rateBuckets.size,
+      uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
     });
   });
 
@@ -261,23 +324,28 @@ async function startServer() {
     }
   });
 
-  app.post('/api/bridge/workspace', verifyPinMiddleware, (req, res) => {
+  app.post('/api/bridge/workspace', bridgeCsrfMiddleware, verifyPinMiddleware, (req, res) => {
     try {
-      const body = req.body;
+      const body = req.body as Record<string, unknown> | null;
       if (!body || !Array.isArray(body.notes) || !Array.isArray(body.folders)) {
         res.status(400).json({ error: 'Invalid workspace payload.' });
         return;
       }
+      if (body.notes.length > 20_000 || body.folders.length > 2_000) {
+        res.status(413).json({ error: 'Workspace exceeds bridge item count limit.' });
+        return;
+      }
+      const migrated = migrateWorkspacePayload(body);
       if (!fs.existsSync(BRIDGE_DIR)) {
         fs.mkdirSync(BRIDGE_DIR, { recursive: true });
       }
       const payload = {
         app: 'DropKeep',
-        version: 1,
+        version: 2,
         exportedAt: new Date().toISOString(),
-        folders: body.folders,
-        notes: body.notes,
-        purgedNoteIds: body.purgedNoteIds || {},
+        folders: migrated.folders,
+        notes: migrated.notes,
+        purgedNoteIds: migrated.purgedNoteIds,
       };
       selfWriteIgnoreUntil = Date.now() + 800;
       fs.writeFileSync(BRIDGE_FILE, JSON.stringify(payload, null, 2), 'utf8');
@@ -286,7 +354,12 @@ async function startServer() {
         count: payload.notes.length,
         source: 'browser-push',
       });
-      res.json({ ok: true, exportedAt: payload.exportedAt, notes: payload.notes.length });
+      res.json({
+        ok: true,
+        exportedAt: payload.exportedAt,
+        notes: payload.notes.length,
+        quarantined: migrated.quarantine.length,
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Bridge write failed.' });
     }
@@ -308,6 +381,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       plugins: hmrDisabled
@@ -350,7 +424,9 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const localDist = path.resolve(__dirname, 'dist');
+    const parentDist = path.resolve(__dirname, '..', 'dist');
+    const distDir = fs.existsSync(localDist) ? localDist : parentDist;
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
@@ -367,7 +443,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start DropKeep server:', err);
-  process.exit(1);
-});
+if (process.env.DROPKEEP_NO_LISTEN !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start DropKeep server:', err);
+    process.exit(1);
+  });
+}

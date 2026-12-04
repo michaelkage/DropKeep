@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   CalendarClock,
   Command,
   CornerDownLeft,
@@ -10,21 +11,25 @@ import {
   KeyRound,
   Lock,
   Moon,
+  Network,
   Plus,
+  Redo2,
   RefreshCw,
   Search,
   Sparkles,
   Sun,
   Terminal,
+  Undo2,
   Upload,
   Wand2,
 } from 'lucide-react';
-import type { FolderItem, Note } from '../types/note';
+import type { FolderItem, Note, SavedSmartView } from '../types/note';
 import { formatDueAt } from '../lib/heuristics';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 export interface PaletteItem {
   id: string;
-  group: 'Actions' | 'Folders' | 'Tags' | 'Notes';
+  group: 'Actions' | 'Views' | 'Folders' | 'Tags' | 'Notes';
   label: string;
   subtitle?: string;
   keywords?: string;
@@ -56,6 +61,13 @@ interface CommandPaletteProps {
   onLockVault: () => void;
   onOpenSettings: () => void;
   onPushBridge: () => void;
+  onOpenGraph?: () => void;
+  savedViews?: SavedSmartView[];
+  onApplySavedView?: (view: SavedSmartView) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -82,10 +94,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onLockVault,
   onOpenSettings,
   onPushBridge,
+  onOpenGraph,
+  savedViews = [],
+  onApplySavedView,
+  onUndo,
+  onRedo,
+  canUndo = false,
+  canRedo = false,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(open, dialogRef);
 
   useEffect(() => {
     if (!open) {
@@ -224,7 +246,72 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onPushBridge();
         },
       },
+      ...(onOpenGraph
+        ? [
+            {
+              id: 'act-graph',
+              group: 'Actions' as const,
+              label: 'Open Knowledge Graph',
+              subtitle: 'Visualize Wiki-Links & related note connections',
+              keywords: 'graph network backlinks links',
+              icon: <Network className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+              onSelect: () => {
+                onClose();
+                onOpenGraph();
+              },
+            },
+          ]
+        : []),
+      ...(canUndo && onUndo
+        ? [
+            {
+              id: 'act-undo',
+              group: 'Actions' as const,
+              label: 'Undo Last Action',
+              subtitle: 'Revert last batch, folder, or status edit (Cmd+Z)',
+              keywords: 'undo revert',
+              icon: <Undo2 className="w-4 h-4 text-slate-500" />,
+              onSelect: () => {
+                onClose();
+                onUndo();
+              },
+            },
+          ]
+        : []),
+      ...(canRedo && onRedo
+        ? [
+            {
+              id: 'act-redo',
+              group: 'Actions' as const,
+              label: 'Redo Action',
+              subtitle: 'Re-apply reverted action (Cmd+Shift+Z)',
+              keywords: 'redo',
+              icon: <Redo2 className="w-4 h-4 text-slate-500" />,
+              onSelect: () => {
+                onClose();
+                onRedo();
+              },
+            },
+          ]
+        : []),
     ];
+
+    if (onApplySavedView) {
+      for (const view of savedViews) {
+        out.push({
+          id: `view-${view.id}`,
+          group: 'Views',
+          label: view.name,
+          subtitle: view.query ? `Query: ${view.query}` : 'Saved workspace view',
+          keywords: `${view.query} ${view.filterValue || ''}`,
+          icon: <Bookmark className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+          onSelect: () => {
+            onClose();
+            onApplySavedView(view);
+          },
+        });
+      }
+    }
 
     if (isVaultConfigured) {
       out.push({
@@ -329,6 +416,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSelectFolder,
     onSelectTag,
     onOpenNote,
+    onOpenGraph,
+    savedViews,
+    onApplySavedView,
+    onUndo,
+    onRedo,
+    canUndo,
+    canRedo,
   ]);
 
   const filtered = useMemo(() => {
@@ -373,6 +467,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"

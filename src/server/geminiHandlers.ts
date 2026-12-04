@@ -12,6 +12,7 @@ export const ALLOWED_PROXY_ENDPOINTS = new Set([
   `${PRIMARY_TEXT_MODEL}:generateContent`,
   `${FALLBACK_TEXT_MODEL}:generateContent`,
   'gemini-3.8-flash:generateContent',
+  'gemini-3.5-transcribe:generateContent',
   `${PRIMARY_EMBEDDING_MODEL}:embedContent`,
   `${PRIMARY_EMBEDDING_MODEL}:batchEmbedContents`,
   'gemini-embedding-2:embedContent',
@@ -29,6 +30,43 @@ export const ALLOWED_OCR_MIMES = new Set([
   'text/csv',
   'application/json',
 ]);
+
+export const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/aac',
+  'audio/x-m4a',
+  'audio/m4a',
+]);
+
+const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function normalizeMimeType(raw: string): string {
+  return raw.split(';')[0].trim().toLowerCase();
+}
+
+function sanitizeBase64Payload(raw: unknown): { ok: true; data: string } | { ok: false; status: number; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, status: 400, error: 'base64Data must be a string.' };
+  }
+  const stripped = raw.replace(/\s+/g, '');
+  if (!stripped) {
+    return { ok: false, status: 400, error: 'base64Data is required.' };
+  }
+  if (stripped.length > 10_800_000) {
+    return { ok: false, status: 413, error: 'Attachment exceeds 8MB limit.' };
+  }
+  if (stripped.length % 4 !== 0 || !BASE64_REGEX.test(stripped)) {
+    return { ok: false, status: 400, error: 'Invalid base64 encoding.' };
+  }
+  return { ok: true, data: stripped };
+}
 
 export interface GeminiHandlerOptions {
   apiKey?: string;
@@ -744,32 +782,31 @@ export async function handleGeminiRequest(
   if (routePath === 'extract-attachment') {
     try {
       const { name, mimeType, base64Data, existingFolders } = body;
-      if (typeof mimeType !== 'string' || !ALLOWED_OCR_MIMES.has(mimeType)) {
+      const normalizedMime = typeof mimeType === 'string' ? normalizeMimeType(mimeType) : '';
+      if (!normalizedMime || !ALLOWED_OCR_MIMES.has(normalizedMime)) {
         return jsonResponse({ error: 'Unsupported attachment MIME type for text extraction.' }, 400);
       }
-      if (typeof base64Data !== 'string' || !base64Data.trim()) {
-        return jsonResponse({ error: 'base64Data is required.' }, 400);
-      }
-      if (base64Data.length > 10_500_000) {
-        return jsonResponse({ error: 'Attachment exceeds 8MB extraction limit.' }, 413);
+      const b64Check = sanitizeBase64Payload(base64Data);
+      if (!b64Check.ok) {
+        return jsonResponse({ error: b64Check.error }, b64Check.status);
       }
 
       const folderStr = Array.isArray(existingFolders) ? existingFolders.join(', ') : 'Inbox';
       const parts =
-        mimeType.startsWith('text/') || mimeType === 'application/json'
+        normalizedMime.startsWith('text/') || normalizedMime === 'application/json'
           ? [
               {
                 text: [
                   `Extract key text, facts, caption, and folder suggestion for file "${String(name || 'file')}". Existing folders: [${folderStr}]`,
-                  decodeBase64Utf8(base64Data).slice(0, 24_000),
+                  decodeBase64Utf8(b64Check.data).slice(0, 24_000),
                 ].join('\n\n'),
               },
             ]
           : [
               {
                 inline_data: {
-                  mime_type: mimeType,
-                  data: base64Data,
+                  mime_type: normalizedMime,
+                  data: b64Check.data,
                 },
               },
               {
@@ -799,6 +836,67 @@ export async function handleGeminiRequest(
       return jsonResponse(parsed);
     } catch (err) {
       return errorJsonResponse(err, 'Attachment extraction failed.');
+    }
+  }
+
+  if (routePath === 'transcribe-audio') {
+    try {
+      const { name, mimeType, base64Data } = body;
+      const normalizedMime = typeof mimeType === 'string' ? normalizeMimeType(mimeType) : '';
+      if (!normalizedMime || !ALLOWED_AUDIO_MIMES.has(normalizedMime)) {
+        return jsonResponse({ error: 'Unsupported audio MIME type for transcription.' }, 400);
+      }
+      const b64Check = sanitizeBase64Payload(base64Data);
+      if (!b64Check.ok) {
+        return jsonResponse({ error: b64Check.error }, b64Check.status);
+      }
+
+      const parsed = await callGenerateJson<{
+        transcript?: string;
+        summary?: string;
+        suggestedTags?: string[];
+      }>({
+        models: ['gemini-3.5-transcribe', ...textModelChain],
+        systemInstruction:
+          'You are DropKeep Voice Memo Transcriber. Produce a faithful verbatim transcript, a crisp 1-3 bullet summary in markdown, and up to 3 topic tags.',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inline_data: {
+                  mime_type: normalizedMime,
+                  data: b64Check.data,
+                },
+              },
+              {
+                text: `Transcribe the voice memo "${String(name || 'voice-memo')}" verbatim and summarize key points or action items.`,
+              },
+            ],
+          },
+        ],
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            transcript: { type: 'STRING' },
+            summary: { type: 'STRING' },
+            suggestedTags: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+          required: ['transcript', 'summary', 'suggestedTags'],
+        },
+        apiKey,
+        fetchImpl,
+      });
+
+      return jsonResponse({
+        transcript: typeof parsed.transcript === 'string' ? parsed.transcript.trim() : '',
+        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+        suggestedTags: Array.isArray(parsed.suggestedTags)
+          ? parsed.suggestedTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 4)
+          : [],
+      });
+    } catch (err) {
+      return errorJsonResponse(err, 'Audio transcription failed.');
     }
   }
 

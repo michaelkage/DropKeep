@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Archive,
+  Bookmark,
   CalendarClock,
   ChevronDown,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Hash,
   Inbox,
   Layers,
+  Network,
   Pencil,
   Sparkles,
   Trash2,
@@ -18,7 +20,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { FolderItem, Note } from '../types/note';
+import type { FolderItem, Note, SavedSmartView } from '../types/note';
 import {
   buildFolderTree,
   isFolderOrDescendant,
@@ -56,6 +58,10 @@ interface SidebarProps {
   importingNotes: boolean;
   backfillProgress: { done: number; total: number } | null;
   onTriggerBackfill: () => void;
+  savedViews?: SavedSmartView[];
+  onApplySavedView?: (view: SavedSmartView) => void;
+  onDeleteSavedView?: (viewId: string) => void;
+  onOpenGraph?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -80,6 +86,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   importingNotes,
   backfillProgress,
   onTriggerBackfill,
+  savedViews = [],
+  onApplySavedView,
+  onDeleteSavedView,
+  onOpenGraph,
 }) => {
   const [creatingParent, setCreatingParent] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
@@ -452,6 +462,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {upcomingCount}
           </span>
         </button>
+
+        {onOpenGraph && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenGraph();
+              onCloseMobile();
+            }}
+            className={navItemClass(false)}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <Network className="w-4 h-4 shrink-0" />
+              <span className="truncate">Knowledge Graph</span>
+            </span>
+          </button>
+        )}
+
+        {savedViews.length > 0 && onApplySavedView && (
+          <div className="pt-3 pb-1 space-y-1">
+            <div className="px-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Saved Views
+            </div>
+            <div className="space-y-0.5">
+              {savedViews.map((view) => (
+                <div key={view.id} className="group flex items-center gap-1 rounded-xl pr-1 hover:bg-slate-100 dark:hover:bg-slate-800/70">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onApplySavedView(view);
+                      onCloseMobile();
+                    }}
+                    className="flex-1 min-w-0 min-h-[36px] px-2.5 py-1 flex items-center gap-2 text-left text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    <Bookmark className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span className="truncate">{view.name}</span>
+                  </button>
+                  {onDeleteSavedView && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSavedView(view.id);
+                      }}
+                      aria-label={`Remove saved view ${view.name}`}
+                      className="w-6 h-6 flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-rose-600"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Folders Header + Sort Control */}
         <div className="pt-3 pb-1 px-2 flex items-center justify-between gap-2">

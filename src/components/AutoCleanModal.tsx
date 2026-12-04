@@ -35,6 +35,8 @@ import {
   formatLivingNote,
 } from '../lib/ai';
 import { computeLineDiff } from '../lib/diff';
+import { looksLikeSacredContent } from '../lib/heuristics';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 interface AutoCleanModalProps {
   open: boolean;
@@ -96,8 +98,12 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
   // M15 per-proposal inline AI refinement state
   const [refineInputs, setRefineInputs] = useState<Record<string, string>>({});
   const [refiningId, setRefiningId] = useState<string | null>(null);
+  const [sacredConfirmed, setSacredConfirmed] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(open, dialogRef);
 
   useEffect(() => {
     if (!open) {
@@ -114,6 +120,7 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
     setExpandedDiffIds(new Set());
     setRefineInputs({});
     setRefiningId(null);
+    setSacredConfirmed(false);
   }, [open, activeFolderFilter, initialSelectedNoteIds]);
 
   const eligibility = useMemo(() => {
@@ -129,6 +136,11 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
       includeArchived,
     });
   }, [notes, scope, activeFolderFilter, includeArchived, initialSelectedNoteIds]);
+
+  const sacredMatches = useMemo(
+    () => eligibility.eligible.filter((n) => looksLikeSacredContent(n.content).isSacred),
+    [eligibility.eligible]
+  );
 
   const existingFolderNames = useMemo(
     () => folders.filter((f) => !f.deletedAt).map((f) => f.name),
@@ -358,6 +370,7 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="autoclean-modal-title"
@@ -477,6 +490,21 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
                     </>
                   )}
                 </div>
+
+                {sacredMatches.length > 0 && (
+                  <label className="mt-2 flex items-start gap-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3 text-xs text-amber-900 dark:text-amber-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sacredConfirmed}
+                      onChange={(e) => setSacredConfirmed(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                    />
+                    <span>
+                      I confirm sending {sacredMatches.length} unlocked{' '}
+                      {sacredMatches.length === 1 ? 'note' : 'notes'} containing code, commands, or tokens to Gemini.
+                    </span>
+                  </label>
+                )}
               </div>
 
               {error && (
@@ -954,7 +982,11 @@ export const AutoCleanModal: React.FC<AutoCleanModalProps> = ({
             {proposals === null ? (
               <button
                 type="button"
-                disabled={running || eligibility.eligible.length === 0}
+                disabled={
+                  running ||
+                  eligibility.eligible.length === 0 ||
+                  (sacredMatches.length > 0 && !sacredConfirmed)
+                }
                 onClick={() => void runBatchClean()}
                 className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
               >

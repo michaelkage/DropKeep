@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Bookmark,
   CalendarClock,
   CheckSquare,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Menu,
   MinusCircle,
   Moon,
+  Redo2,
   RefreshCw,
   Search,
   Settings as SettingsIcon,
@@ -23,14 +25,18 @@ import {
   Sun,
   Tag,
   Trash2,
+  Undo2,
   Wand2,
   X,
 } from 'lucide-react';
 import type {
   Attachment,
   AutoCleanResolution,
+  FolderItem,
   Note,
+  NoteRecurrence,
   NoteVersion,
+  SavedSmartView,
   SmartOrganizePlan,
   SyncOutboxItem,
 } from './types/note';
@@ -74,12 +80,13 @@ import { useAiPipeline } from './hooks/useAiPipeline';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useReminders } from './hooks/useReminders';
 import { QuickCaptureBar } from './components/QuickCaptureBar';
-import { NoteCard } from './components/NoteCard';
+import { VirtualizedNoteGrid } from './components/VirtualizedNoteGrid';
 import { NoteEditorModal } from './components/NoteEditorModal';
 import { SmartOrganizeModal } from './components/SmartOrganizeModal';
 import { AutoCleanModal } from './components/AutoCleanModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ImportModal } from './components/ImportModal';
+import { KnowledgeGraphModal } from './components/KnowledgeGraphModal';
 import { Sidebar, type SidebarFilter } from './components/Sidebar';
 import { CommandPalette } from './components/CommandPalette';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -119,6 +126,10 @@ export default function App() {
     setSyncConflicts,
     offlineAiQueue,
     setOfflineAiQueue,
+    quarantinedRecords,
+    appendQuarantinedRecords,
+    clearQuarantinedRecords,
+    hydrateNoteHistory,
     enqueueOfflineAiTask,
     hydrated,
     notesRef,
@@ -142,6 +153,31 @@ export default function App() {
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(false);
+
+  // Saved Views UI state
+  const [saveViewOpen, setSaveViewOpen] = useState(false);
+  const [saveViewName, setSaveViewName] = useState('');
+
+  // Multi-step Undo/Redo stack (max 25 snapshots)
+  const undoStackRef = useRef<Array<{ notes: Note[]; folders: FolderItem[]; label: string }>>([]);
+  const redoStackRef = useRef<Array<{ notes: Note[]; folders: FolderItem[]; label: string }>>([]);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+
+  const pushUndoSnapshot = useCallback((label: string) => {
+    undoStackRef.current = [
+      ...undoStackRef.current.slice(-24),
+      {
+        notes: notesRef.current.map((n) => ({ ...n })),
+        folders: foldersRef.current.map((f) => ({ ...f })),
+        label,
+      },
+    ];
+    redoStackRef.current = [];
+    setCanUndo(true);
+    setCanRedo(false);
+  }, [foldersRef, notesRef]);
 
   // Multi-select batch actions state
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
@@ -206,6 +242,42 @@ export default function App() {
     []
   );
 
+  const handleUndo = useCallback(() => {
+    const snap = undoStackRef.current.pop();
+    if (!snap) return;
+    redoStackRef.current = [
+      ...redoStackRef.current.slice(-24),
+      {
+        notes: notesRef.current.map((n) => ({ ...n })),
+        folders: foldersRef.current.map((f) => ({ ...f })),
+        label: snap.label,
+      },
+    ];
+    setNotes(snap.notes);
+    setFolders(snap.folders);
+    setCanUndo(undoStackRef.current.length > 0);
+    setCanRedo(true);
+    notify(`Undid: ${snap.label}`);
+  }, [foldersRef, notesRef, notify, setFolders, setNotes]);
+
+  const handleRedo = useCallback(() => {
+    const snap = redoStackRef.current.pop();
+    if (!snap) return;
+    undoStackRef.current = [
+      ...undoStackRef.current.slice(-24),
+      {
+        notes: notesRef.current.map((n) => ({ ...n })),
+        folders: foldersRef.current.map((f) => ({ ...f })),
+        label: snap.label,
+      },
+    ];
+    setNotes(snap.notes);
+    setFolders(snap.folders);
+    setCanUndo(true);
+    setCanRedo(redoStackRef.current.length > 0);
+    notify(`Redid: ${snap.label}`);
+  }, [foldersRef, notesRef, notify, setFolders, setNotes]);
+
   // M1 + M5 + M14: Sacred Vault Hook
   const {
     vaultPassphrase,
@@ -218,6 +290,7 @@ export default function App() {
     encryptNoteAttachments,
     handleSetupVault,
     handleUnlockVault,
+    handleRotateVaultPassphrase,
     handleUnlockWithRecovery,
     handleGenerateRecoveryKit,
     handleLockVault,
@@ -237,6 +310,7 @@ export default function App() {
     googleUser,
     driveToken,
     syncing,
+    syncProgress,
     runDriveSync,
     flushOutboxNow,
     handleSignInGoogle,
@@ -261,16 +335,20 @@ export default function App() {
     setSyncOutbox,
     setSyncConflicts,
     setDecryptedContents,
+    onQuarantineRecords: (items) => {
+      void appendQuarantinedRecords(items);
+    },
     onRequestConfirm: setConfirmState,
     notify,
   });
 
-  // M1 + M7: Offline AI Queue, OCR, Embedding & Inbox Sort Hook
+  // M1 + M7 + M9: Offline AI Queue, OCR, Voice Transcription, Embedding & Inbox Sort Hook
   const {
     autoSortingInbox,
     backfillProgress,
     indexNoteEmbeddingAsync,
     extractAttachmentOcrAsync,
+    transcribeAudioAttachmentAsync,
     autoClassifyNoteAsync,
     handleAutoSortInbox,
     startBackfill,
@@ -288,17 +366,64 @@ export default function App() {
     notify,
   });
 
-  // M1 + M11: Due Reminders & Native/Web Notification Hook
-  const { ensureNotificationPermission } = useReminders({
-    hydrated,
-    notes,
-    notesRef,
-    setNotes,
-    onOpenNote: (id) => setEditingNoteId(id),
-    notify,
-  });
+  // M1 + M10 + M11: Due Reminders, Snooze, Recurrence & Native/Web Notification Hook
+  const { ensureNotificationPermission, snoozeNoteReminder, completeRecurringReminder } =
+    useReminders({
+      hydrated,
+      notes,
+      notesRef,
+      setNotes,
+      onOpenNote: (id) => setEditingNoteId(id),
+      notify,
+    });
 
-  // M1 + M3: Keyboard Shortcuts & IPC Deep-Links
+  // M10: Auto-purge expired trashed notes on hydration or retention setting change
+  const lastRetentionCheckRef = useRef<string>('');
+  useEffect(() => {
+    if (!hydrated) return;
+    const days = settings.trashRetentionDays ?? 30;
+    if (!days || days <= 0) return;
+    const checkKey = `${days}`;
+    if (lastRetentionCheckRef.current === checkKey && notesRef.current.every((n) => !n.deletedAt || n.deletedAt + days * 86_400_000 >= Date.now())) {
+      return;
+    }
+    const now = Date.now();
+    const cutoff = now - days * 86_400_000;
+    const expired = notesRef.current.filter((n) => typeof n.deletedAt === 'number' && n.deletedAt < cutoff);
+    lastRetentionCheckRef.current = checkKey;
+    if (expired.length === 0) return;
+
+    const expiredIds = new Set(expired.map((n) => n.id));
+    void (async () => {
+      const nextPurged: Record<string, number> = {};
+      const outboxAdditions: SyncOutboxItem[] = [];
+      for (const n of expired) {
+        nextPurged[n.id] = now;
+        for (const att of n.attachments || []) {
+          if (att.localBlobKey) await deleteAttachmentBlob(att.localBlobKey);
+          if (att.driveFileId) {
+            outboxAdditions.push({
+              id: `outbox-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              type: 'delete-drive-file',
+              driveFileId: att.driveFileId,
+              attempts: 0,
+              nextRetryAt: now,
+              createdAt: now,
+            });
+          }
+        }
+        await deleteNotePartitions(n.id);
+      }
+      setPurgedIds((prev) => ({ ...prev, ...nextPurged }));
+      if (outboxAdditions.length > 0) {
+        setSyncOutbox((prev) => [...prev, ...outboxAdditions]);
+      }
+      setNotes((prev) => prev.filter((n) => !expiredIds.has(n.id)));
+      notify(`Auto-purged ${expired.length} expired ${expired.length === 1 ? 'note' : 'notes'} from Trash.`);
+    })();
+  }, [hydrated, settings.trashRetentionDays, notesRef, setNotes, setPurgedIds, setSyncOutbox, notify]);
+
+  // M1 + M3 + M12: Keyboard Shortcuts & IPC Deep-Links
   useKeyboardShortcuts({
     paletteOpen,
     setPaletteOpen,
@@ -314,6 +439,8 @@ export default function App() {
     setImportModalOpen,
     settingsOpen,
     setSettingsOpen,
+    graphOpen,
+    setGraphOpen,
     selectedCount: selectedNoteIds.size,
     clearSelection: () => setSelectedNoteIds(new Set()),
     searchQuery,
@@ -321,6 +448,8 @@ export default function App() {
     searchInputRef,
     onFocusCapture: () => setCaptureFocusSignal((n) => n + 1),
     onOpenReminderNote: (noteId) => setEditingNoteId(noteId),
+    onUndo: handleUndo,
+    onRedo: handleRedo,
   });
 
   // M3: Listen for dropkeep:// protocol capture prefill payloads in Electron
@@ -372,7 +501,7 @@ export default function App() {
     return () => window.removeEventListener('focus', onFocus);
   }, [checkShareTarget]);
 
-  // Create Note (M5 encrypted attachments + M11 dueAt + M3 auto-close quick capture)
+  // Create Note (M5 encrypted attachments + M9 audio transcription + M10 recurrence + M3 auto-close quick capture)
   const handleCreateNote = async (params: {
     title: string;
     content: string;
@@ -381,6 +510,7 @@ export default function App() {
     isPinned: boolean;
     isLocked: boolean;
     dueAt?: number | null;
+    recurrence?: NoteRecurrence;
     files: File[];
   }) => {
     const now = Date.now();
@@ -441,6 +571,7 @@ export default function App() {
       isEncrypted: shouldEncrypt,
       encryptedPayload,
       dueAt: params.dueAt ?? null,
+      recurrence: params.recurrence || 'none',
       attachments,
       relatedNoteIds: [],
       history: [],
@@ -468,7 +599,11 @@ export default function App() {
     if (!shouldEncrypt) {
       void indexNoteEmbeddingAsync(noteId, newNote.title, params.content);
       for (const pair of blobPairs) {
-        void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+        if (pair.att.mimeType.startsWith('audio/')) {
+          void transcribeAudioAttachmentAsync(noteId, pair.att, pair.file);
+        } else {
+          void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+        }
       }
     }
 
@@ -534,6 +669,7 @@ export default function App() {
       setDecryptedContents((prev) => ({ ...prev, [targetNoteId]: nextPlain }));
     }
 
+    pushUndoSnapshot('Merge into note');
     setNotes((prev) =>
       prev.map((n) => {
         if (n.id !== targetNoteId) return n;
@@ -550,11 +686,18 @@ export default function App() {
       })
     );
 
-    notify('Merged into existing note (original saved in History).');
+    notify('Merged into existing note (original saved in History).', 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
     if (!existingTarget?.isEncrypted) {
       void indexNoteEmbeddingAsync(targetNoteId, updatedTitle, nextPlain);
       for (const pair of blobPairs) {
-        void extractAttachmentOcrAsync(targetNoteId, pair.att, pair.file);
+        if (pair.att.mimeType.startsWith('audio/')) {
+          void transcribeAudioAttachmentAsync(targetNoteId, pair.att, pair.file);
+        } else {
+          void extractAttachmentOcrAsync(targetNoteId, pair.att, pair.file);
+        }
       }
     }
 
@@ -682,7 +825,7 @@ export default function App() {
     }
   };
 
-  const handleAttachFilesToNote = async (noteId: string, fileList: FileList) => {
+  const handleAttachFilesToNote = async (noteId: string, fileList: FileList | File[]) => {
     const existing = notesRef.current.find((n) => n.id === noteId);
     if (!existing) return;
     const shouldEncrypt = Boolean(existing.isLocked && vaultPassphrase && settings.vaultSalt);
@@ -717,7 +860,11 @@ export default function App() {
     await handleSaveNote(noteId, { attachments: nextAtts });
     if (!existing.isEncrypted && !shouldEncrypt) {
       for (const pair of blobPairs) {
-        void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+        if (pair.att.mimeType.startsWith('audio/')) {
+          void transcribeAudioAttachmentAsync(noteId, pair.att, pair.file);
+        } else {
+          void extractAttachmentOcrAsync(noteId, pair.att, pair.file);
+        }
       }
     }
   };
@@ -750,6 +897,8 @@ export default function App() {
   };
 
   const handleToggleArchive = (noteId: string) => {
+    const target = notesRef.current.find((n) => n.id === noteId);
+    pushUndoSnapshot(target?.isArchived ? 'Unarchive note' : 'Archive note');
     setNotes((prev) =>
       prev.map((n) =>
         n.id === noteId
@@ -761,6 +910,7 @@ export default function App() {
 
   const handleMoveToTrash = (noteId: string) => {
     const now = Date.now();
+    pushUndoSnapshot('Move note to Trash');
     setNotes((prev) =>
       prev.map((n) =>
         n.id === noteId
@@ -773,10 +923,11 @@ export default function App() {
       next.delete(noteId);
       return next;
     });
-    notify('Moved note to Trash.');
+    notify('Moved note to Trash.', 'info', { label: 'Undo', onClick: handleUndo });
   };
 
   const handleRestoreFromTrash = (noteId: string) => {
+    pushUndoSnapshot('Restore note from Trash');
     setNotes((prev) =>
       prev.map((n) =>
         n.id === noteId ? { ...n, deletedAt: null, updatedAt: Date.now() } : n
@@ -895,6 +1046,7 @@ export default function App() {
       notes,
     });
     if (result.renamedPath === normalizeFolderPath(oldPath)) return;
+    pushUndoSnapshot('Rename folder');
     setFolders(result.folders);
     setNotes(result.notes);
     if (filter.type === 'folder' && isFolderOrDescendant(filter.folder, oldPath)) {
@@ -902,7 +1054,10 @@ export default function App() {
       const suffix = filter.folder.slice(normalizedOld.length);
       setFilter({ type: 'folder', folder: normalizeFolderPath(`${result.renamedPath}${suffix}`) });
     }
-    notify(`Updated folder to "${result.renamedPath}" (${result.movedNotesCount} notes updated).`);
+    notify(`Updated folder to "${result.renamedPath}" (${result.movedNotesCount} notes updated).`, 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
   };
 
   // M10: Drag-and-drop folder hierarchy reparenting
@@ -922,13 +1077,14 @@ export default function App() {
 
   const handleDropNoteToFolder = (noteId: string, folderPath: string) => {
     const norm = normalizeFolderPath(folderPath);
+    pushUndoSnapshot('Move note to folder');
     setFolders((prev) => ensureFolderHierarchy([norm], prev));
     setNotes((prev) =>
       prev.map((n) =>
         n.id === noteId ? { ...n, folder: norm, updatedAt: Date.now() } : n
       )
     );
-    notify(`Moved note into ${norm}.`);
+    notify(`Moved note into ${norm}.`, 'info', { label: 'Undo', onClick: handleUndo });
   };
 
   const handleDeleteFolder = (folderPath: string) => {
@@ -950,6 +1106,7 @@ export default function App() {
       confirmLabel: 'Remove Folder',
       onConfirm: () => {
         setConfirmState(null);
+        pushUndoSnapshot('Remove folder');
         const now = Date.now();
         setFolders((prev) =>
           prev.map((f) =>
@@ -968,7 +1125,10 @@ export default function App() {
         if (filter.type === 'folder' && isFolderOrDescendant(filter.folder, normalized)) {
           setFilter({ type: 'folder', folder: fallbackParent });
         }
-        notify(`Folder removed; notes moved to ${fallbackParent}.`);
+        notify(`Folder removed; notes moved to ${fallbackParent}.`, 'info', {
+          label: 'Undo',
+          onClick: handleUndo,
+        });
       },
     });
   };
@@ -1041,7 +1201,7 @@ export default function App() {
     );
   };
 
-  const handleImportFiles = async (files: FileList, format: ImportSourceFormat) => {
+  const handleImportFiles = async (files: FileList | File[], format: ImportSourceFormat) => {
     setImportingNotes(true);
     try {
       const result = await importNotesFromAnyApp(files, notes, format);
@@ -1096,6 +1256,7 @@ export default function App() {
     const now = Date.now();
     const newFolderPaths: string[] = [];
     const lockedSet = new Set(notes.filter((n) => n.isLocked).map((n) => n.id));
+    pushUndoSnapshot('Apply Smart Organize');
 
     setNotes((prev) => {
       let updated = [...prev];
@@ -1192,6 +1353,7 @@ export default function App() {
     const resMap = new Map(resolutions.filter((r) => r.applyClean).map((r) => [r.noteId, r]));
     const newFolderPaths: string[] = [];
     let updatedCount = 0;
+    pushUndoSnapshot('Apply Auto-Clean');
 
     setNotes((prev) =>
       prev.map((n) => {
@@ -1297,19 +1459,24 @@ export default function App() {
 
   const handleBatchMoveFolder = () => {
     if (selectedNoteIds.size === 0) return;
+    pushUndoSnapshot('Batch move notes');
     const norm = normalizeFolderPath(batchFolderTarget);
     const now = Date.now();
     setFolders((prev) => ensureFolderHierarchy([norm], prev));
     setNotes((prev) =>
       prev.map((n) => (selectedNoteIds.has(n.id) ? { ...n, folder: norm, updatedAt: now } : n))
     );
-    notify(`Moved ${selectedNoteIds.size} notes to ${norm}.`);
+    notify(`Moved ${selectedNoteIds.size} notes to ${norm}.`, 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
     setSelectedNoteIds(new Set());
   };
 
   const handleBatchAddTag = () => {
     const cleanTag = batchTagInput.trim().replace(/^#/, '').toLowerCase();
     if (!cleanTag || selectedNoteIds.size === 0) return;
+    pushUndoSnapshot('Batch add tag');
     const now = Date.now();
     setNotes((prev) =>
       prev.map((n) =>
@@ -1326,6 +1493,7 @@ export default function App() {
   const handleBatchRemoveTag = () => {
     const cleanTag = batchTagInput.trim().replace(/^#/, '').toLowerCase();
     if (!cleanTag || selectedNoteIds.size === 0) return;
+    pushUndoSnapshot('Batch remove tag');
     const now = Date.now();
     setNotes((prev) =>
       prev.map((n) =>
@@ -1358,6 +1526,7 @@ export default function App() {
       );
       return;
     }
+    pushUndoSnapshot('Batch merge notes');
     const sorted = [...selected].sort(
       (a, b) => Number(b.isPinned) - Number(a.isPinned) || a.createdAt - b.createdAt
     );
@@ -1409,19 +1578,26 @@ export default function App() {
       })
     );
 
-    notify(`Merged ${sources.length} notes into "${target.title || 'Untitled Note'}" (History saved).`);
+    notify(`Merged ${sources.length} notes into "${target.title || 'Untitled Note'}" (History saved).`, 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
     setSelectedNoteIds(new Set());
   };
 
   const handleBatchArchive = () => {
     if (selectedNoteIds.size === 0) return;
+    pushUndoSnapshot('Batch archive notes');
     const now = Date.now();
     setNotes((prev) =>
       prev.map((n) =>
         selectedNoteIds.has(n.id) ? { ...n, isArchived: true, isPinned: false, updatedAt: now } : n
       )
     );
-    notify(`Archived ${selectedNoteIds.size} notes.`);
+    notify(`Archived ${selectedNoteIds.size} notes.`, 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
     setSelectedNoteIds(new Set());
   };
 
@@ -1441,13 +1617,17 @@ export default function App() {
 
   const handleBatchTrash = () => {
     if (selectedNoteIds.size === 0) return;
+    pushUndoSnapshot('Batch move to Trash');
     const now = Date.now();
     setNotes((prev) =>
       prev.map((n) =>
         selectedNoteIds.has(n.id) ? { ...n, deletedAt: now, isPinned: false, updatedAt: now } : n
       )
     );
-    notify(`Moved ${selectedNoteIds.size} notes to Trash.`);
+    notify(`Moved ${selectedNoteIds.size} notes to Trash.`, 'info', {
+      label: 'Undo',
+      onClick: handleUndo,
+    });
     setSelectedNoteIds(new Set());
   };
 
@@ -1587,10 +1767,65 @@ export default function App() {
       ? 'Archived'
       : 'Trash';
 
-  const containerClass =
-    settings.viewMode === 'list'
-      ? 'flex flex-col gap-2.5 max-w-4xl'
-      : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 items-start';
+  const highlightTerms = useMemo(
+    () => parsedQuery.freeText.trim().split(/\s+/).filter((t) => t.length >= 2),
+    [parsedQuery.freeText]
+  );
+
+  const handleSaveCurrentView = (customName?: string) => {
+    const rawName = (customName ?? saveViewName).trim();
+    const fallbackName =
+      searchQuery.trim() ||
+      (filter.type === 'folder'
+        ? `Folder: ${getFolderLeafName(filter.folder)}`
+        : filter.type === 'tag'
+        ? `#${filter.tag}`
+        : `${viewTitle}${typeFilter !== 'all' ? ` (${typeFilter})` : ''}`);
+    const name = rawName || fallbackName;
+    const newView: SavedSmartView = {
+      id: `view-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      query: searchQuery.trim(),
+      filterType: filter.type,
+      filterValue:
+        filter.type === 'folder' ? filter.folder : filter.type === 'tag' ? filter.tag : undefined,
+      typeFilter,
+      createdAt: Date.now(),
+    };
+    setSettings((prev) => ({
+      ...prev,
+      savedViews: [newView, ...(prev.savedViews || [])].slice(0, 20),
+    }));
+    setSaveViewOpen(false);
+    setSaveViewName('');
+    notify(`Saved view "${name}".`);
+  };
+
+  const handleApplySavedView = (view: SavedSmartView) => {
+    if (view.filterType === 'folder' && view.filterValue) {
+      setFilter({ type: 'folder', folder: view.filterValue });
+    } else if (view.filterType === 'tag' && view.filterValue) {
+      setFilter({ type: 'tag', tag: view.filterValue });
+    } else if (
+      view.filterType === 'upcoming' ||
+      view.filterType === 'archived' ||
+      view.filterType === 'trash'
+    ) {
+      setFilter({ type: view.filterType });
+    } else {
+      setFilter({ type: 'all' });
+    }
+    setTypeFilter(view.typeFilter || 'all');
+    setSearchQuery(view.query || '');
+  };
+
+  const handleDeleteSavedView = (viewId: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      savedViews: (prev.savedViews || []).filter((v) => v.id !== viewId),
+    }));
+    notify('Removed saved view.');
+  };
 
   const [inlineSubfolderOpen, setInlineSubfolderOpen] = useState(false);
   const [inlineSubfolderName, setInlineSubfolderName] = useState('');
@@ -1712,6 +1947,31 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {(canUndo || canRedo) && (
+            <div className="hidden md:flex items-center gap-0.5 mr-0.5">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={handleUndo}
+                title="Undo last action (Cmd/Ctrl + Z)"
+                aria-label="Undo last action"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition-colors"
+              >
+                <Undo2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={handleRedo}
+                title="Redo action (Cmd/Ctrl + Shift + Z)"
+                aria-label="Redo action"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition-colors"
+              >
+                <Redo2 className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -1810,6 +2070,10 @@ export default function App() {
           importingNotes={importingNotes}
           backfillProgress={backfillProgress}
           onTriggerBackfill={() => void startBackfill(resolvedNotes)}
+          savedViews={settings.savedViews}
+          onApplySavedView={handleApplySavedView}
+          onDeleteSavedView={handleDeleteSavedView}
+          onOpenGraph={() => setGraphOpen(true)}
         />
 
         <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 space-y-6 pb-24">
@@ -1964,6 +2228,62 @@ export default function App() {
                       ))}
                     </div>
 
+                    {(searchQuery.trim() || typeFilter !== 'all' || filter.type !== 'all') && (
+                      saveViewOpen ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSaveCurrentView();
+                          }}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={saveViewName}
+                            onChange={(e) => setSaveViewName(e.target.value)}
+                            placeholder="View name..."
+                            className="h-[34px] w-32 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="h-[34px] px-2.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSaveViewOpen(false);
+                              setSaveViewName('');
+                            }}
+                            className="h-[34px] px-1.5 text-xs text-slate-500"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSaveViewName(
+                              searchQuery.trim() ||
+                                (filter.type === 'folder'
+                                  ? getFolderLeafName(filter.folder)
+                                  : filter.type === 'tag'
+                                  ? `#${filter.tag}`
+                                  : viewTitle)
+                            );
+                            setSaveViewOpen(true);
+                          }}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Bookmark className="w-3.5 h-3.5" />
+                          <span>Save view</span>
+                        </button>
+                      )
+                    )}
+
                     <button
                       type="button"
                       onClick={() => {
@@ -2067,31 +2387,30 @@ export default function App() {
                     <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                       Pinned
                     </h2>
-                    <div className={containerClass}>
-                      {pinnedNotes.map((note) => (
-                        <NoteCard
-                          key={note.id}
-                          note={note}
-                          viewMode={settings.viewMode}
-                          isVaultLocked={isVaultLocked}
-                          onDecryptAttachmentBlob={decryptAttachmentForPreview}
-                          selectionMode={selectedNoteIds.size > 0}
-                          selected={selectedNoteIds.has(note.id)}
-                          onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : undefined}
-                          onOpen={(n) => setEditingNoteId(n.id)}
-                          onTogglePin={handleTogglePin}
-                          onToggleLock={(id) => void handleToggleLock(id)}
-                          onToggleArchive={handleToggleArchive}
-                          onMoveToTrash={handleMoveToTrash}
-                          onRestoreFromTrash={handleRestoreFromTrash}
-                          onPermanentDelete={handlePermanentDelete}
-                          onToggleCheckbox={handleToggleCheckbox}
-                          onSelectFolder={(f) => setFilter({ type: 'folder', folder: f })}
-                          onSelectTag={(t) => setFilter({ type: 'tag', tag: t })}
-                          onCopyNote={(n) => void handleCopyNote(n)}
-                        />
-                      ))}
-                    </div>
+                    <VirtualizedNoteGrid
+                      notes={pinnedNotes}
+                      viewMode={settings.viewMode}
+                      isVaultLocked={isVaultLocked}
+                      onDecryptAttachmentBlob={decryptAttachmentForPreview}
+                      selectionMode={selectedNoteIds.size > 0}
+                      selectedNoteIds={selectedNoteIds}
+                      onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : () => {}}
+                      onOpenNote={(n) => setEditingNoteId(n.id)}
+                      onTogglePin={handleTogglePin}
+                      onToggleLock={(id) => void handleToggleLock(id)}
+                      onToggleArchive={handleToggleArchive}
+                      onMoveToTrash={handleMoveToTrash}
+                      onRestoreFromTrash={handleRestoreFromTrash}
+                      onPermanentDelete={handlePermanentDelete}
+                      onToggleCheckbox={handleToggleCheckbox}
+                      onSelectFolder={(f) => setFilter({ type: 'folder', folder: f })}
+                      onSelectTag={(t) => setFilter({ type: 'tag', tag: t })}
+                      onCopyNote={(n) => void handleCopyNote(n)}
+                      highlightTerms={highlightTerms}
+                      onSnoozeReminder={snoozeNoteReminder}
+                      onCompleteRecurring={completeRecurringReminder}
+                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                    />
                   </section>
                 )}
 
@@ -2102,31 +2421,30 @@ export default function App() {
                         Others
                       </h2>
                     )}
-                    <div className={containerClass}>
-                      {regularNotes.map((note) => (
-                        <NoteCard
-                          key={note.id}
-                          note={note}
-                          viewMode={settings.viewMode}
-                          isVaultLocked={isVaultLocked}
-                          onDecryptAttachmentBlob={decryptAttachmentForPreview}
-                          selectionMode={selectedNoteIds.size > 0}
-                          selected={selectedNoteIds.has(note.id)}
-                          onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : undefined}
-                          onOpen={(n) => setEditingNoteId(n.id)}
-                          onTogglePin={handleTogglePin}
-                          onToggleLock={(id) => void handleToggleLock(id)}
-                          onToggleArchive={handleToggleArchive}
-                          onMoveToTrash={handleMoveToTrash}
-                          onRestoreFromTrash={handleRestoreFromTrash}
-                          onPermanentDelete={handlePermanentDelete}
-                          onToggleCheckbox={handleToggleCheckbox}
-                          onSelectFolder={(f) => setFilter({ type: 'folder', folder: f })}
-                          onSelectTag={(t) => setFilter({ type: 'tag', tag: t })}
-                          onCopyNote={(n) => void handleCopyNote(n)}
-                        />
-                      ))}
-                    </div>
+                    <VirtualizedNoteGrid
+                      notes={regularNotes}
+                      viewMode={settings.viewMode}
+                      isVaultLocked={isVaultLocked}
+                      onDecryptAttachmentBlob={decryptAttachmentForPreview}
+                      selectionMode={selectedNoteIds.size > 0}
+                      selectedNoteIds={selectedNoteIds}
+                      onToggleSelect={filter.type !== 'trash' ? toggleSelectNote : () => {}}
+                      onOpenNote={(n) => setEditingNoteId(n.id)}
+                      onTogglePin={handleTogglePin}
+                      onToggleLock={(id) => void handleToggleLock(id)}
+                      onToggleArchive={handleToggleArchive}
+                      onMoveToTrash={handleMoveToTrash}
+                      onRestoreFromTrash={handleRestoreFromTrash}
+                      onPermanentDelete={handlePermanentDelete}
+                      onToggleCheckbox={handleToggleCheckbox}
+                      onSelectFolder={(f) => setFilter({ type: 'folder', folder: f })}
+                      onSelectTag={(t) => setFilter({ type: 'tag', tag: t })}
+                      onCopyNote={(n) => void handleCopyNote(n)}
+                      highlightTerms={highlightTerms}
+                      onSnoozeReminder={snoozeNoteReminder}
+                      onCompleteRecurring={completeRecurringReminder}
+                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                    />
                   </section>
                 )}
               </div>
@@ -2278,9 +2596,24 @@ export default function App() {
           autoRunFormatOnAppend={settings.autoRunFormatOnAppend}
           proxyPin={settings.proxyPin}
           isVaultLocked={isVaultLocked}
+          readerFontScale={settings.readerFontScale}
+          readerMeasure={settings.readerMeasure}
           onUnlockVault={handleUnlockVault}
           onDecryptAttachmentBlob={decryptAttachmentForPreview}
           onEnsureReminderPermission={ensureNotificationPermission}
+          onLoadHistory={async (id) => {
+            await hydrateNoteHistory(id);
+          }}
+          onTranscribeAttachment={async (nid, att) => {
+            const blob = await decryptAttachmentForPreview(att);
+            if (blob) {
+              await transcribeAudioAttachmentAsync(nid, att, blob);
+            } else {
+              notify('Audio blob could not be read locally.', 'error');
+            }
+          }}
+          onSnoozeReminder={snoozeNoteReminder}
+          onCompleteRecurring={completeRecurringReminder}
           onClose={() => setEditingNoteId(null)}
           onSave={(id, updates, reason) => void handleSaveNote(id, updates, reason)}
           onAttachFilesToNote={handleAttachFilesToNote}
@@ -2291,6 +2624,15 @@ export default function App() {
           onNotify={notify}
         />
       )}
+
+      <KnowledgeGraphModal
+        open={graphOpen}
+        notes={resolvedNotes}
+        folders={folders}
+        isVaultLocked={isVaultLocked}
+        onClose={() => setGraphOpen(false)}
+        onSelectNote={(n) => setEditingNoteId(n.id)}
+      />
 
       <CommandPalette
         open={paletteOpen}
@@ -2321,6 +2663,13 @@ export default function App() {
         onLockVault={handleLockVault}
         onOpenSettings={() => setSettingsOpen(true)}
         onPushBridge={() => void handlePushBridge()}
+        onOpenGraph={() => setGraphOpen(true)}
+        savedViews={settings.savedViews}
+        onApplySavedView={handleApplySavedView}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        canUndo={canUndo}
+        canRedo={canRedo}
       />
 
       <SmartOrganizeModal
@@ -2356,9 +2705,12 @@ export default function App() {
         user={googleUser}
         hasDriveToken={Boolean(driveToken)}
         syncing={syncing}
+        syncProgress={syncProgress}
         isVaultLocked={isVaultLocked}
         syncConflicts={syncConflicts}
         syncOutbox={syncOutbox}
+        quarantinedRecords={quarantinedRecords}
+        onClearQuarantine={() => void clearQuarantinedRecords()}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={(partial) => setSettings((prev) => ({ ...prev, ...partial }))}
         onSignInGoogle={() => void handleSignInGoogle()}
@@ -2371,6 +2723,7 @@ export default function App() {
         }
         onSetupVault={handleSetupVault}
         onUnlockVault={handleUnlockVault}
+        onRotateVaultPassphrase={handleRotateVaultPassphrase}
         onGenerateRecoveryKit={handleGenerateRecoveryKit}
         onUnlockWithRecovery={handleUnlockWithRecovery}
         onLockVault={handleLockVault}
@@ -2386,6 +2739,7 @@ export default function App() {
       <ImportModal
         open={importModalOpen}
         importing={importingNotes}
+        existingNotes={notes}
         onClose={() => setImportModalOpen(false)}
         onImportFiles={(files, format) => void handleImportFiles(files, format)}
       />
@@ -2403,9 +2757,12 @@ export default function App() {
         <OfflineIndicator />
       </div>
 
+      <div role="status" aria-live="polite" className="sr-only">
+        {toast?.message || ''}
+      </div>
+
       {toast && (
         <div
-          role="status"
           className={`no-print fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg transition-transform flex items-center gap-3 ${
             toast.tone === 'error'
               ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 text-rose-900 dark:text-rose-200'

@@ -36,6 +36,8 @@ export interface EncryptedPayload {
   ciphertext: string;
 }
 
+export type NoteRecurrence = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+
 export interface Note {
   id: string;
   title: string;
@@ -51,10 +53,12 @@ export interface Note {
   attachments: Attachment[];
   relatedNoteIds: string[];
   history: NoteVersion[];
+  historyCount?: number;
   embedding?: number[];
   embeddingTextHash?: string;
   takeoutSourceHash?: string;
   dueAt?: number | null;
+  recurrence?: NoteRecurrence;
   remindedAt?: number;
   createdAt: number;
   updatedAt: number;
@@ -69,6 +73,24 @@ export interface FolderItem {
   deletedAt?: number | null;
 }
 
+export interface SavedSmartView {
+  id: string;
+  name: string;
+  query: string;
+  filterType?: 'all' | 'upcoming' | 'folder' | 'tag' | 'archived' | 'trash';
+  filterValue?: string;
+  typeFilter?: 'all' | 'checklists' | 'locked' | 'attachments';
+  createdAt: number;
+}
+
+export interface QuarantinedRecord {
+  id: string;
+  entity: 'note' | 'folder';
+  reason: string;
+  rawPreview: string;
+  quarantinedAt: number;
+}
+
 export interface AppSettings {
   autoRunFormatOnAppend: boolean;
   autoSortOnCapture: boolean;
@@ -80,8 +102,14 @@ export interface AppSettings {
   theme: 'light' | 'dark' | 'system';
   lastSyncedAt?: number;
   lastSyncedSnapshotHash?: string;
+  lastRemoteModifiedTime?: string;
   vaultSalt?: string;
   vaultVerifier?: EncryptedPayload;
+  autoLockMinutes?: 0 | 5 | 15 | 60;
+  trashRetentionDays?: 0 | 7 | 30 | 90;
+  savedViews?: SavedSmartView[];
+  readerFontScale?: 'compact' | 'default' | 'large';
+  readerMeasure?: 'comfortable' | 'wide';
 }
 
 export interface AiClarificationOption {
@@ -227,7 +255,7 @@ export interface SyncOutboxItem {
 
 export interface OfflineAiTask {
   id: string;
-  kind: 'auto-sort' | 'embed' | 'ocr';
+  kind: 'auto-sort' | 'embed' | 'ocr' | 'transcribe';
   noteId: string;
   attachmentId?: string;
   createdAt: number;

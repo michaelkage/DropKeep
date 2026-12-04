@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  Bold,
   CalendarClock,
   Check,
+  ChevronDown,
+  Code,
   Columns2,
   Copy,
   Download,
@@ -11,19 +14,26 @@ import {
   FileText,
   FolderInput,
   GitCompare,
+  Heading2,
   HelpCircle,
+  Highlighter,
   History,
+  Italic,
   KeyRound,
   Lightbulb,
   Link2,
+  ListChecks,
+  ListTree,
   Lock,
   LockOpen,
+  Mic,
   Paperclip,
   Pin,
   Plus,
   Printer,
   RotateCcw,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -35,6 +45,7 @@ import type {
   FolderItem,
   Note,
   NoteColor,
+  NoteRecurrence,
   NoteVersion,
 } from '../types/note';
 import {
@@ -46,6 +57,7 @@ import {
   extractWikiLinks,
   formatDueAt,
   formatRelativeTime,
+  looksLikeSacredContent,
 } from '../lib/heuristics';
 import {
   classifyNoteFolder,
@@ -57,6 +69,12 @@ import { normalizeFolderPath } from '../lib/folders';
 import { computeLineDiff } from '../lib/diff';
 import { findRelatedNotesByEmbedding } from '../lib/searchEngine';
 import { saveAttachmentBlob } from '../lib/storage';
+import {
+  buildMarkdownWithFrontmatter,
+  buildStandaloneHtmlNote,
+} from '../lib/workspaceExporter';
+import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AttachmentItem } from './AttachmentPreview';
 import { NOTE_COLOR_CLASSES } from './NoteCard';
@@ -116,16 +134,22 @@ interface NoteEditorModalProps {
   autoRunFormatOnAppend: boolean;
   proxyPin?: string;
   isVaultLocked?: boolean;
+  readerFontScale?: 'compact' | 'default' | 'large';
+  readerMeasure?: 'comfortable' | 'wide';
   onUnlockVault?: (passphrase: string) => Promise<boolean>;
   onDecryptAttachmentBlob?: (attachment: Attachment) => Promise<Blob | undefined>;
   onEnsureReminderPermission?: () => Promise<boolean>;
+  onLoadHistory?: (noteId: string) => Promise<void> | void;
+  onTranscribeAttachment?: (noteId: string, attachment: Attachment) => Promise<void>;
+  onSnoozeReminder?: (noteId: string, preset: '15m' | '1h' | 'tomorrow9am') => void;
+  onCompleteRecurring?: (noteId: string) => void;
   onClose: () => void;
   onSave: (
     noteId: string,
     updates: Partial<Note>,
     historyReason?: NoteVersion['reason']
   ) => void;
-  onAttachFilesToNote?: (noteId: string, files: FileList) => Promise<void>;
+  onAttachFilesToNote?: (noteId: string, files: FileList | File[]) => Promise<void>;
   onRestoreVersion: (noteId: string, version: NoteVersion) => void;
   onToggleArchive: (noteId: string) => void;
   onMoveToTrash: (noteId: string) => void;
@@ -140,9 +164,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   autoRunFormatOnAppend,
   proxyPin,
   isVaultLocked = false,
+  readerFontScale = 'default',
+  readerMeasure = 'comfortable',
   onUnlockVault,
   onDecryptAttachmentBlob,
   onEnsureReminderPermission,
+  onLoadHistory,
+  onTranscribeAttachment,
+  onSnoozeReminder,
+  onCompleteRecurring,
   onClose,
   onSave,
   onAttachFilesToNote,
@@ -163,6 +193,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [isPinned, setIsPinned] = useState(note.isPinned);
   const [isLocked, setIsLocked] = useState(note.isLocked);
   const [dueAt, setDueAt] = useState<number | null>(note.dueAt ?? null);
+  const [recurrence, setRecurrence] = useState<NoteRecurrence>(note.recurrence || 'none');
   const [attachments, setAttachments] = useState<Attachment[]>(note.attachments || []);
   const [relatedNoteIds, setRelatedNoteIds] = useState<string[]>(note.relatedNoteIds || []);
 
@@ -172,6 +203,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [appendText, setAppendText] = useState('');
   const [refinePrompt, setRefinePrompt] = useState('');
   const [showHistory, setShowHistory] = useState(false);
+  const [showOutline, setShowOutline] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [formatting, setFormatting] = useState(false);
   const [classifying, setClassifying] = useState(false);
@@ -181,6 +214,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [aiError, setAiError] = useState<{
     message: string;
     retryAction: 'format' | 'classify' | null;
+  } | null>(null);
+  const [sacredAiPending, setSacredAiPending] = useState<{
+    reason: string;
+    sourceContent: string;
+    outputReason: NoteVersion['reason'];
+    userGuidance?: string;
   } | null>(null);
   const [pendingQuestions, setPendingQuestions] = useState<AiClarificationQuestion[]>([]);
   const [pendingAdditions, setPendingAdditions] = useState<AiSuggestedAddition[]>([]);
@@ -192,6 +231,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  const recorder = useVoiceRecorder();
+  useFocusTrap(true, dialogRef);
 
   useEffect(() => {
     setTitle(note.title);
@@ -203,20 +246,30 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setIsPinned(note.isPinned);
     setIsLocked(note.isLocked);
     setDueAt(note.dueAt ?? null);
+    setRecurrence(note.recurrence || 'none');
     setAttachments(note.attachments || []);
     setRelatedNoteIds(note.relatedNoteIds || []);
     setViewMode(note.isLocked ? 'raw' : 'interactive');
     setShowHistory(false);
+    setShowOutline(false);
+    setExportMenuOpen(false);
     setDiffVersionId(null);
     setAppendText('');
     setRefinePrompt('');
     setAiError(null);
+    setSacredAiPending(null);
     setPendingQuestions([]);
     setPendingAdditions([]);
     setCustomReplies({});
     setWikiTrigger(null);
     setSlashTrigger(null);
   }, [note]);
+
+  useEffect(() => {
+    if (showHistory && (note.historyCount ?? 0) > (note.history?.length ?? 0)) {
+      void onLoadHistory?.(note.id);
+    }
+  }, [showHistory, note.id, note.historyCount, note.history?.length, onLoadHistory]);
 
   const sortedFolderNames = useMemo(() => {
     const set = new Set(folders.filter((f) => !f.deletedAt).map((f) => f.name));
@@ -227,6 +280,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       return a.localeCompare(b, undefined, { sensitivity: 'base' });
     });
   }, [folders, folder]);
+
+  const headings = useMemo(() => {
+    const out: Array<{ line: number; level: number; text: string }> = [];
+    const lines = content.split('\n');
+    lines.forEach((line, idx) => {
+      const m = /^(#{1,3})\s+(.+)$/.exec(line);
+      if (m) {
+        out.push({ line: idx, level: m[1].length, text: m[2].trim() });
+      }
+    });
+    return out;
+  }, [content]);
 
   const parseTags = (raw: string) =>
     Array.from(
@@ -263,6 +328,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       isPinned !== note.isPinned ||
       isLocked !== note.isLocked ||
       (dueAt ?? null) !== (note.dueAt ?? null) ||
+      recurrence !== (note.recurrence || 'none') ||
       attachments.length !== (note.attachments || []).length ||
       relatedNoteIds.length !== (note.relatedNoteIds || []).length);
 
@@ -280,6 +346,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         isPinned,
         isLocked,
         dueAt,
+        recurrence: dueAt !== null ? recurrence : 'none',
         remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
         attachments,
         relatedNoteIds: syncedRelated,
@@ -416,7 +483,67 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     });
   };
 
-  // Checklist & list Enter continuation + popover keyboard navigation
+  const insertInlineWrap = (left: string, right = left, placeholder = 'text') => {
+    const el = editorTextareaRef.current;
+    if (!el || isLocked || isCipherLocked) return;
+    const start = el.selectionStart ?? content.length;
+    const end = el.selectionEnd ?? content.length;
+    const selected = content.slice(start, end) || placeholder;
+    const nextVal = content.slice(0, start) + left + selected + right + content.slice(end);
+    setContent(nextVal);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + left.length, start + left.length + selected.length);
+    });
+  };
+
+  const insertLinePrefix = (prefix: string) => {
+    const el = editorTextareaRef.current;
+    if (!el || isLocked || isCipherLocked) return;
+    const pos = el.selectionStart ?? content.length;
+    const lineStart = content.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+    const nextVal = content.slice(0, lineStart) + prefix + content.slice(lineStart);
+    setContent(nextVal);
+    const nextPos = pos + prefix.length;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  const scrollToHeading = (lineIdx: number) => {
+    const el = editorTextareaRef.current;
+    if (!el) {
+      setViewMode('raw');
+      setTimeout(() => scrollToHeading(lineIdx), 30);
+      return;
+    }
+    const lines = content.split('\n');
+    let offset = 0;
+    for (let idx = 0; idx < lineIdx && idx < lines.length; idx++) {
+      offset += lines[idx].length + 1;
+    }
+    el.focus();
+    el.setSelectionRange(offset, offset + (lines[lineIdx]?.length || 0));
+  };
+
+  const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files;
+    if (!files || files.length === 0) return;
+    const mediaFiles = Array.from(files).filter((f) => f.size > 0);
+    if (mediaFiles.length === 0) return;
+    e.preventDefault();
+    void handleAttachFiles(mediaFiles);
+    const el = e.currentTarget;
+    const pos = el.selectionStart ?? content.length;
+    const snippets = mediaFiles
+      .map((f) => (f.type.startsWith('image/') ? `![${f.name}](attachment)` : `[${f.name}](attachment)`))
+      .join('\n');
+    const nextVal = content.slice(0, pos) + snippets + content.slice(pos);
+    setContent(nextVal);
+  };
+
+  // Checklist & list Enter continuation + Tab indent/outdent + formatting hotkeys + popover keyboard navigation
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') {
       if (wikiTrigger || slashTrigger) {
@@ -434,6 +561,51 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if ((e.key === 'Tab' || e.key === 'Enter') && slashTrigger && slashCandidates.length > 0) {
       e.preventDefault();
       applySlashCommand(slashCandidates[0]);
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !isLocked && !isCipherLocked) {
+      const lowerKey = e.key.toLowerCase();
+      if (lowerKey === 'b') {
+        e.preventDefault();
+        insertInlineWrap('**', '**', 'bold');
+        return;
+      }
+      if (lowerKey === 'i') {
+        e.preventDefault();
+        insertInlineWrap('*', '*', 'italic');
+        return;
+      }
+      if (lowerKey === 'k') {
+        e.preventDefault();
+        insertInlineWrap('[', '](https://)', 'link text');
+        return;
+      }
+    }
+
+    if (e.key === 'Tab' && !isLocked && !isCipherLocked) {
+      e.preventDefault();
+      const el = e.currentTarget;
+      const pos = el.selectionStart ?? 0;
+      const before = content.slice(0, pos);
+      const after = content.slice(pos);
+      const lineStart = before.lastIndexOf('\n') + 1;
+      const lineEndIdx = content.indexOf('\n', lineStart);
+      const actualEnd = lineEndIdx === -1 ? content.length : lineEndIdx;
+      const currentLine = content.slice(lineStart, actualEnd);
+      if (e.shiftKey) {
+        if (currentLine.startsWith('  ')) {
+          const nextVal = content.slice(0, lineStart) + currentLine.slice(2) + content.slice(actualEnd);
+          setContent(nextVal);
+          const nextPos = Math.max(lineStart, pos - 2);
+          requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+        }
+      } else {
+        const nextVal = before.slice(0, lineStart) + '  ' + before.slice(lineStart) + after;
+        setContent(nextVal);
+        const nextPos = pos + 2;
+        requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+      }
       return;
     }
 
@@ -486,13 +658,29 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const runAiFormatting = async (
     sourceContent: string,
     reason: NoteVersion['reason'] = 'ai-format',
-    userGuidance?: string
+    userGuidance?: string,
+    forceSacred = false
   ) => {
     if (isLocked || isCipherLocked) {
       onNotify('Exact Text Locked is enabled. Unlock the note to allow AI structuring.', 'error');
       return;
     }
     if (!sourceContent.trim()) return;
+
+    if (!forceSacred) {
+      const sacred = looksLikeSacredContent(sourceContent);
+      if (sacred.isSacred) {
+        setSacredAiPending({
+          reason: sacred.reason,
+          sourceContent,
+          outputReason: reason,
+          userGuidance,
+        });
+        return;
+      }
+    }
+    setSacredAiPending(null);
+
     setFormatting(true);
     setAiError(null);
     try {
@@ -675,7 +863,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     }
   };
 
-  const handleAttachFiles = async (fileList: FileList) => {
+  const handleAttachFiles = async (fileList: FileList | File[]) => {
     if (onAttachFilesToNote) {
       await onAttachFilesToNote(note.id, fileList);
       return;
@@ -699,6 +887,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     onSave(note.id, { attachments: next });
   };
 
+  const handleToggleVoiceRecord = async () => {
+    if (recorder.isRecording) {
+      const file = await recorder.stopRecording();
+      if (file) {
+        await handleAttachFiles([file]);
+      }
+    } else {
+      await recorder.startRecording();
+    }
+  };
+
   const handleRemoveAttachment = (attId: string) => {
     const next = attachments.filter((a) => a.id !== attId);
     setAttachments(next);
@@ -717,13 +916,23 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     }
   };
 
+  const draftSnapshotNote: Note = {
+    ...note,
+    title: title.trim(),
+    content,
+    folder: normalizedFolder,
+    tags: parseTags(tagsText),
+    dueAt,
+    recurrence,
+  };
+
   const handleDownloadMarkdown = () => {
     const filename =
       (title.trim() || 'dropkeep-note')
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/g, '-')
         .replace(/^-|-$/g, '') + '.md';
-    const body = title.trim() ? `# ${title.trim()}\n\n${content}` : content;
+    const body = buildMarkdownWithFrontmatter(draftSnapshotNote);
     const blob = new Blob([body], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -733,6 +942,49 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    setExportMenuOpen(false);
+  };
+
+  const handleDownloadHtml = () => {
+    const filename =
+      (title.trim() || 'dropkeep-note')
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-|-$/g, '') + '.html';
+    const html = buildStandaloneHtmlNote(draftSnapshotNote);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setExportMenuOpen(false);
+  };
+
+  const handleCopyRichText = async () => {
+    const html = buildStandaloneHtmlNote(draftSnapshotNote);
+    const plain = title.trim() ? `${title.trim()}\n\n${content}` : content;
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/html': new Blob([html], { type: 'text/html' }),
+            'text/plain': new Blob([plain], { type: 'text/plain' }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(plain);
+      }
+      onNotify('Copied rich HTML + plain text to clipboard.');
+    } catch {
+      await navigator.clipboard.writeText(plain).catch(() => {});
+      onNotify('Copied plain text to clipboard.');
+    } finally {
+      setExportMenuOpen(false);
+    }
   };
 
   const handleUnlockAttempt = async (e: React.FormEvent) => {
@@ -786,6 +1038,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   };
 
   const cardSurface = NOTE_COLOR_CLASSES[color || 'default'];
+  const modalMeasureClass =
+    readerMeasure === 'wide' ? 'sm:max-w-5xl' : 'sm:max-w-3xl';
+  const fontScaleClass =
+    readerFontScale === 'compact'
+      ? 'text-[13px]'
+      : readerFontScale === 'large'
+      ? 'text-base'
+      : 'text-sm';
 
   return (
     <div
@@ -793,11 +1053,12 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       onClick={handleClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Edit note"
         onClick={(e) => e.stopPropagation()}
-        className={`printable-note relative flex flex-col w-full sm:max-w-4xl max-h-[94vh] sm:max-h-[89vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
+        className={`printable-note relative flex flex-col w-full ${modalMeasureClass} max-h-[94vh] sm:max-h-[89vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
       >
         {/* Top Editor Toolbar */}
         <div className="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200/70 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 backdrop-blur-sm">
@@ -875,6 +1136,22 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
               </button>
             )}
 
+            {!isCipherLocked && headings.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => setShowOutline((o) => !o)}
+                title="Document Outline"
+                aria-pressed={showOutline}
+                className={`min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg transition-colors ${
+                  showOutline
+                    ? 'bg-slate-200 dark:bg-slate-700 text-slate-900 dark:text-white'
+                    : 'text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <ListTree className="w-4 h-4" />
+              </button>
+            )}
+
             {!isCipherLocked && (
               <>
                 <button
@@ -886,14 +1163,43 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadMarkdown}
-                  title="Download Markdown (.md)"
-                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <Download className="w-4 h-4" />
-                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setExportMenuOpen((o) => !o)}
+                    title="Export note"
+                    aria-expanded={exportMenuOpen}
+                    className="min-h-[38px] px-2 flex items-center gap-0.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Download className="w-4 h-4" />
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                  {exportMenuOpen && (
+                    <div className="absolute right-0 mt-1 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 z-30 text-xs">
+                      <button
+                        type="button"
+                        onClick={handleDownloadMarkdown}
+                        className="w-full px-3 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Markdown (.md)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadHtml}
+                        className="w-full px-3 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Standalone HTML (.html)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyRichText()}
+                        className="w-full px-3 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Copy Rich Text
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -918,7 +1224,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
             >
               <History className="w-4 h-4" />
               <span className="tabular-nums text-[11px] opacity-80">
-                {note.history?.length || 0}
+                {Math.max(note.history?.length || 0, note.historyCount || 0)}
               </span>
             </button>
 
@@ -949,6 +1255,52 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         {/* Main Scrollable Body + Optional History/Diff Drawer */}
         <div className="flex-1 overflow-y-auto flex flex-col md:flex-row">
           <div className="flex-1 p-5 space-y-4 overflow-y-auto">
+            {sacredAiPending && !isCipherLocked && (
+              <div
+                role="alert"
+                className="no-print rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <span className="flex-1 min-w-[220px]">
+                  {sacredAiPending.reason}. Sending code or credentials to AI may alter exact text or expose secrets.
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsLocked(true);
+                      setViewMode('raw');
+                      setSacredAiPending(null);
+                    }}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold"
+                  >
+                    Lock Text Instead
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runAiFormatting(
+                        sacredAiPending.sourceContent,
+                        sacredAiPending.outputReason,
+                        sacredAiPending.userGuidance,
+                        true
+                      )
+                    }
+                    className="min-h-[32px] px-2.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 font-semibold"
+                  >
+                    Run AI Anyway
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSacredAiPending(null)}
+                    aria-label="Cancel AI confirmation"
+                    className="min-h-[32px] px-2 rounded-lg hover:bg-amber-200/50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {aiError && !isCipherLocked && (
               <div
                 role="alert"
@@ -960,7 +1312,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     <button
                       type="button"
                       disabled={formatting}
-                      onClick={() => void runAiFormatting(content, 'ai-format')}
+                      onClick={() => void runAiFormatting(content, 'ai-format', undefined, true)}
                       className="h-7 px-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold inline-flex items-center gap-1"
                     >
                       <RotateCcw className="w-3 h-3" />
@@ -1040,6 +1392,96 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   className="w-full bg-transparent font-display text-xl font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
                 />
 
+                {showOutline && headings.length >= 2 && (
+                  <div className="no-print rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-950/60 p-3 space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      Outline
+                    </p>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      {headings.map((h) => (
+                        <button
+                          key={`${h.line}-${h.text}`}
+                          type="button"
+                          onClick={() => scrollToHeading(h.line)}
+                          className={`text-xs text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 text-left ${
+                            h.level > 1 ? 'pl-2' : 'font-semibold'
+                          }`}
+                        >
+                          {h.text}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(viewMode === 'raw' || viewMode === 'split') && !isLocked && (
+                  <div className="no-print flex flex-wrap items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-2 py-1">
+                    <button
+                      type="button"
+                      onClick={() => insertInlineWrap('**', '**', 'bold')}
+                      title="Bold (Cmd+B)"
+                      aria-label="Bold"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Bold className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertInlineWrap('*', '*', 'italic')}
+                      title="Italic (Cmd+I)"
+                      aria-label="Italic"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Italic className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertInlineWrap('`', '`', 'code')}
+                      title="Inline Code"
+                      aria-label="Inline code"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Code className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertInlineWrap('==', '==', 'highlight')}
+                      title="Highlight (==text==)"
+                      aria-label="Highlight text"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Highlighter className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertInlineWrap('[', '](https://)', 'link text')}
+                      title="Insert Link (Cmd+K)"
+                      aria-label="Insert link"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertLinePrefix('## ')}
+                      title="Section Heading"
+                      aria-label="Section heading"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <Heading2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => insertLinePrefix('- [ ] ')}
+                      title="Checklist Item"
+                      aria-label="Checklist item"
+                      className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                    >
+                      <ListChecks className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 {viewMode === 'split' && !isLocked ? (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 relative">
                     <div className="relative">
@@ -1056,13 +1498,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         onKeyUp={(e) =>
                           updateTextareaTriggers(content, e.currentTarget.selectionStart)
                         }
+                        onPaste={handleTextareaPaste}
                         onKeyDown={handleTextareaKeyDown}
                         rows={13}
                         placeholder="Markdown, [[Wiki-Links]], /commands, checklists..."
-                        className="w-full min-h-[260px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-950/50 p-3.5 leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none font-mono text-[13px]"
+                        className={`w-full min-h-[260px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-950/50 p-3.5 leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none font-mono ${fontScaleClass}`}
                       />
                     </div>
-                    <div className="min-h-[260px] max-h-[420px] overflow-y-auto rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-3.5">
+                    <div className={`min-h-[260px] max-h-[420px] overflow-y-auto rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-3.5 ${fontScaleClass}`}>
                       {content.trim() ? (
                         <MarkdownChecklistView
                           content={content}
@@ -1090,16 +1533,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       onKeyUp={(e) =>
                         updateTextareaTriggers(content, e.currentTarget.selectionStart)
                       }
+                      onPaste={handleTextareaPaste}
                       onKeyDown={handleTextareaKeyDown}
                       rows={11}
                       placeholder="Write or paste anything... Type [[ to link a note or / on a new line for templates"
-                      className={`w-full min-h-[220px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-950/40 p-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none ${
+                      className={`w-full min-h-[220px] resize-y rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/60 dark:bg-slate-950/40 p-3.5 leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none ${fontScaleClass} ${
                         isLocked ? 'font-mono text-[13px]' : ''
                       }`}
                     />
                   </div>
                 ) : (
-                  <div className="min-h-[180px] rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-4">
+                  <div className={`min-h-[180px] rounded-xl border border-slate-200/60 dark:border-slate-800 bg-white/50 dark:bg-slate-950/30 p-4 ${fontScaleClass}`}>
                     {content.trim() ? (
                       <MarkdownChecklistView
                         content={content}
@@ -1416,18 +1860,43 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
                 {(attachments.length > 0 || !note.deletedAt) && (
                   <div className="space-y-2 pt-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                         Attachments ({attachments.length})
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="no-print inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                      >
-                        <Paperclip className="w-3.5 h-3.5" />
-                        Add files
-                      </button>
+                      <div className="no-print flex items-center gap-3">
+                        {recorder.supported && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleVoiceRecord()}
+                            className={`inline-flex items-center gap-1 text-xs font-medium tabular-nums ${
+                              recorder.isRecording
+                                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                : 'text-slate-600 dark:text-slate-300 hover:text-blue-600'
+                            }`}
+                          >
+                            {recorder.isRecording ? (
+                              <>
+                                <Square className="w-3 h-3 fill-current" />
+                                Stop ({recorder.elapsedSec}s)
+                              </>
+                            ) : (
+                              <>
+                                <Mic className="w-3.5 h-3.5" />
+                                Record voice
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          <Paperclip className="w-3.5 h-3.5" />
+                          Add files
+                        </button>
+                      </div>
                       <input
                         ref={fileInputRef}
                         type="file"
@@ -1439,6 +1908,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         }}
                       />
                     </div>
+                    {recorder.error && (
+                      <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                        {recorder.error}
+                      </p>
+                    )}
                     {attachments.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {attachments.map((att) => (
@@ -1447,6 +1921,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                             attachment={att}
                             isVaultLocked={isVaultLocked}
                             onDecryptBlob={onDecryptAttachmentBlob}
+                            onTranscribeAudio={
+                              onTranscribeAttachment
+                                ? (item) => onTranscribeAttachment(note.id, item)
+                                : undefined
+                            }
                             onRemove={handleRemoveAttachment}
                           />
                         ))}
@@ -1615,7 +2094,10 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       {dueAt !== null && (
                         <button
                           type="button"
-                          onClick={() => setDueAt(null)}
+                          onClick={() => {
+                            setDueAt(null);
+                            setRecurrence('none');
+                          }}
                           className="no-print text-[11px] font-medium text-rose-500 hover:underline"
                         >
                           Clear
@@ -1629,6 +2111,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                         const val = e.target.value;
                         if (!val) {
                           setDueAt(null);
+                          setRecurrence('none');
                         } else {
                           const ms = new Date(val).getTime();
                           if (Number.isFinite(ms)) {
@@ -1640,16 +2123,71 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
                     />
                     {dueAt !== null && (
-                      <p
-                        className={`mt-0.5 text-[11px] tabular-nums ${
-                          dueAt < Date.now()
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-blue-600 dark:text-blue-400'
-                        }`}
-                      >
-                        {formatDueAt(dueAt).overdue ? 'Overdue: ' : 'Due: '}
-                        {formatDueAt(dueAt).label}
-                      </p>
+                      <div className="mt-1.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <p
+                            className={`text-[11px] tabular-nums ${
+                              dueAt < Date.now()
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-blue-600 dark:text-blue-400'
+                            }`}
+                          >
+                            {formatDueAt(dueAt).overdue ? 'Overdue: ' : 'Due: '}
+                            {formatDueAt(dueAt).label}
+                          </p>
+                          <select
+                            aria-label="Repeat reminder"
+                            value={recurrence}
+                            onChange={(e) => setRecurrence(e.target.value as NoteRecurrence)}
+                            className="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px] text-slate-700 dark:text-slate-200"
+                          >
+                            <option value="none">One-time</option>
+                            <option value="daily">Daily</option>
+                            <option value="weekdays">Weekdays</option>
+                            <option value="weekly">Weekly</option>
+                            <option value="monthly">Monthly</option>
+                          </select>
+                        </div>
+
+                        {(onSnoozeReminder || onCompleteRecurring) && (
+                          <div className="no-print flex flex-wrap items-center gap-1">
+                            {onSnoozeReminder && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onSnoozeReminder(note.id, '15m')}
+                                  className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-600 dark:text-slate-300 hover:border-blue-500"
+                                >
+                                  +15m
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onSnoozeReminder(note.id, '1h')}
+                                  className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-600 dark:text-slate-300 hover:border-blue-500"
+                                >
+                                  +1h
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onSnoozeReminder(note.id, 'tomorrow9am')}
+                                  className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-600 dark:text-slate-300 hover:border-blue-500"
+                                >
+                                  Tomorrow 9a
+                                </button>
+                              </>
+                            )}
+                            {onCompleteRecurring && (
+                              <button
+                                type="button"
+                                onClick={() => onCompleteRecurring(note.id)}
+                                className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
+                              >
+                                {recurrence !== 'none' ? 'Done & Next' : 'Done'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>

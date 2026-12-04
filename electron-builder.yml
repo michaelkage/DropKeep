@@ -5,11 +5,10 @@ directories:
   output: release
 files:
   - dist/**/*
-  - electron/**/*
-  - server.ts
-  - src/server/**/*
-  - src/lib/geminiResilience.ts
+  - dist-electron/**/*
   - package.json
+extraMetadata:
+  main: dist-electron/main.cjs
 protocols:
   name: DropKeep Capture URL
   schemes:

@@ -1,4 +1,4 @@
-import type { Note } from '../types/note';
+import type { Note, NoteRecurrence } from '../types/note';
 
 const URL_REGEX = /\bhttps?:\/\/[^\s<>"'`)\]]+/gi;
 const WIKI_LINK_REGEX = /\[\[([^[\]\n]+)\]\]/g;
@@ -271,4 +271,102 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function computeNextRecurrence(
+  currentDueAt: number,
+  recurrence: NoteRecurrence | undefined,
+  now = Date.now()
+): number | null {
+  if (!recurrence || recurrence === 'none') return null;
+  const cursor = new Date(currentDueAt);
+  if (Number.isNaN(cursor.getTime())) return null;
+
+  const advanceOnce = () => {
+    if (recurrence === 'daily') {
+      cursor.setDate(cursor.getDate() + 1);
+    } else if (recurrence === 'weekdays') {
+      do {
+        cursor.setDate(cursor.getDate() + 1);
+      } while (cursor.getDay() === 0 || cursor.getDay() === 6);
+    } else if (recurrence === 'weekly') {
+      cursor.setDate(cursor.getDate() + 7);
+    } else if (recurrence === 'monthly') {
+      const targetDay = cursor.getDate();
+      cursor.setDate(1);
+      cursor.setMonth(cursor.getMonth() + 1);
+      const maxDay = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate();
+      cursor.setDate(Math.min(targetDay, maxDay));
+    }
+  };
+
+  let guard = 0;
+  do {
+    advanceOnce();
+    guard += 1;
+  } while (cursor.getTime() <= now && guard < 400);
+
+  return cursor.getTime();
+}
+
+export function getSnoozeTarget(
+  preset: '15m' | '1h' | 'tomorrow9am',
+  now = Date.now()
+): number {
+  if (preset === '15m') return now + 15 * 60_000;
+  if (preset === '1h') return now + 60 * 60_000;
+  const d = new Date(now);
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d.getTime();
+}
+
+export function splitHighlightMatches(
+  text: string,
+  queryTerms: string[]
+): Array<{ text: string; matched: boolean }> {
+  if (!text) return [];
+  const terms = Array.from(
+    new Set(
+      queryTerms
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  if (terms.length === 0) {
+    return [{ text, matched: false }];
+  }
+
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const regex = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const parts = text.split(regex);
+  const lowerSet = new Set(terms.map((t) => t.toLowerCase()));
+
+  return parts
+    .filter((p) => p.length > 0)
+    .map((part) => ({
+      text: part,
+      matched: lowerSet.has(part.toLowerCase()),
+    }));
+}
+
+export function truncateMarkdownLinesSafe(
+  content: string,
+  maxLines = 14
+): { text: string; truncated: boolean } {
+  const lines = content.split('\n');
+  if (lines.length <= maxLines) {
+    return { text: content, truncated: false };
+  }
+  const sliced = lines.slice(0, maxLines);
+  let openFences = 0;
+  for (const line of sliced) {
+    if (line.trimStart().startsWith('```')) {
+      openFences += 1;
+    }
+  }
+  const text =
+    openFences % 2 === 1 ? `${sliced.join('\n')}\n\`\`\`` : sliced.join('\n');
+  return { text, truncated: true };
 }

@@ -1,5 +1,7 @@
 declare module 'electron' {
   export interface BrowserWindowConstructorOptions {
+    x?: number;
+    y?: number;
     width?: number;
     height?: number;
     minWidth?: number;
@@ -26,8 +28,11 @@ declare module 'electron' {
     hide(): void;
     focus(): void;
     close(): void;
+    maximize(): void;
+    isMaximized(): boolean;
     isMinimized(): boolean;
     isDestroyed(): boolean;
+    getNormalBounds(): { x: number; y: number; width: number; height: number };
     restore(): void;
     on(event: string, listener: (...args: unknown[]) => void): this;
     once(event: string, listener: (...args: unknown[]) => void): this;
@@ -57,6 +62,23 @@ declare module 'electron' {
 
   export const Menu: {
     buildFromTemplate(template: Array<Record<string, unknown>>): unknown;
+  };
+
+  export const screen: {
+    getAllDisplays(): Array<{ workArea: { x: number; y: number; width: number; height: number } }>;
+  };
+
+  export const session: {
+    defaultSession: {
+      webRequest: {
+        onHeadersReceived(
+          listener: (
+            details: { responseHeaders?: Record<string, string[]> },
+            callback: (resp: { responseHeaders?: Record<string, string[]> }) => void
+          ) => void
+        ): void;
+      };
+    };
   };
 
   export const shell: {

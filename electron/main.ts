@@ -7,10 +7,13 @@ import {
   Menu,
   nativeImage,
   Notification,
+  screen,
+  session,
   shell,
   Tray,
 } from 'electron';
 import { spawn, type ChildProcess } from 'child_process';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -22,11 +25,73 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const SERVER_PORT = Number(process.env.DROPKEEP_DESKTOP_PORT || process.env.PORT || 3000);
 const BASE_URL = process.env.DROPKEEP_SERVER_URL || `http://localhost:${SERVER_PORT}`;
 
+const PRELOAD_PATH = fs.existsSync(path.join(__dirname, 'preload.cjs'))
+  ? path.join(__dirname, 'preload.cjs')
+  : path.join(__dirname, 'preload.ts');
+
 let mainWindow: BrowserWindow | null = null;
 let quickCaptureWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let serverProc: ChildProcess | null = null;
 let isQuitting = false;
+
+interface PersistedWindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
+function getWindowStatePath(): string {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function loadWindowState(): PersistedWindowState {
+  const defaults: PersistedWindowState = { width: 1280, height: 840 };
+  try {
+    const file = getWindowStatePath();
+    if (!fs.existsSync(file)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<PersistedWindowState>;
+    const width = typeof raw.width === 'number' && raw.width >= 600 ? raw.width : 1280;
+    const height = typeof raw.height === 'number' && raw.height >= 480 ? raw.height : 840;
+    if (typeof raw.x === 'number' && typeof raw.y === 'number') {
+      const displays = screen.getAllDisplays();
+      const visible = displays.some((d) => {
+        const b = d.workArea;
+        return (
+          raw.x! + 60 >= b.x &&
+          raw.x! <= b.x + b.width - 60 &&
+          raw.y! + 40 >= b.y &&
+          raw.y! <= b.y + b.height - 40
+        );
+      });
+      if (visible) {
+        return { x: raw.x, y: raw.y, width, height, isMaximized: Boolean(raw.isMaximized) };
+      }
+    }
+    return { width, height, isMaximized: Boolean(raw.isMaximized) };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveWindowState(win: BrowserWindow): void {
+  try {
+    if (win.isDestroyed()) return;
+    const bounds = win.getNormalBounds();
+    const state: PersistedWindowState = {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      isMaximized: win.isMaximized(),
+    };
+    fs.writeFileSync(getWindowStatePath(), JSON.stringify(state), 'utf8');
+  } catch {
+    // Non-fatal state persistence error
+  }
+}
 
 const TRAY_ICON_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAWElEQVQ4T2NkoBAwUqifAa6A8f///0wMDAwM48aNY0DXgM0QGBgYGP7//4+iGJsL8BlA1AAMDAwM//79wy+LzRDsLiBmAEZ0YGRgYGJgZGSkJjoIA0QDAKM3G98B6eQ3AAAAAElFTkSuQmCC';
@@ -73,35 +138,90 @@ async function ensureLocalServer(): Promise<void> {
 
   if (alreadyUp) return;
 
-  const tsxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  serverProc = spawn(tsxBin, ['tsx', path.join(ROOT_DIR, 'server.ts')], {
-    cwd: ROOT_DIR,
-    env: {
-      ...process.env,
-      PORT: String(SERVER_PORT),
-      NODE_ENV: app.isPackaged ? 'production' : process.env.NODE_ENV || 'development',
-    },
-    stdio: 'ignore',
-  });
+  const dataDir = path.join(app.getPath('userData'), 'workspace');
+  const compiledServer = path.join(__dirname, 'server.mjs');
+  const useCompiled = fs.existsSync(compiledServer);
+
+  if (useCompiled) {
+    serverProc = spawn(process.execPath, [compiledServer], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        DROPKEEP_DATA_DIR: dataDir,
+        PORT: String(SERVER_PORT),
+        NODE_ENV: 'production',
+      },
+      stdio: 'ignore',
+    });
+  } else {
+    const tsxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    serverProc = spawn(tsxBin, ['tsx', path.join(ROOT_DIR, 'server.ts')], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        DROPKEEP_DATA_DIR: dataDir,
+        PORT: String(SERVER_PORT),
+        NODE_ENV: app.isPackaged ? 'production' : process.env.NODE_ENV || 'development',
+      },
+      stdio: 'ignore',
+    });
+  }
 
   await waitForServer(BASE_URL, 15_000);
 }
 
+function applySecurityCsp(): void {
+  if (!app.isPackaged) return;
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const csp = [
+      "default-src 'self'",
+      "script-src 'self' https://apis.google.com https://accounts.google.com",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "media-src 'self' blob:",
+      "connect-src 'self' http://localhost:* https://www.googleapis.com https://accounts.google.com https://oauth2.googleapis.com",
+      "frame-src https://accounts.google.com https://content.googleapis.com",
+    ].join('; ');
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [csp],
+      },
+    });
+  });
+}
+
 function createMainWindow(): BrowserWindow {
+  const initial = loadWindowState();
   const win = new BrowserWindow({
-    width: 1280,
-    height: 840,
+    x: initial.x,
+    y: initial.y,
+    width: initial.width,
+    height: initial.height,
     minWidth: 820,
     minHeight: 560,
     title: 'DropKeep',
     backgroundColor: '#f7f6f2',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.ts'),
+      preload: PRELOAD_PATH,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
+
+  if (initial.isMaximized) {
+    win.maximize();
+  }
+
+  let saveTimer: NodeJS.Timeout | null = null;
+  const scheduleBoundsSave = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveWindowState(win), 250);
+  };
+  win.on('resize', scheduleBoundsSave);
+  win.on('move', scheduleBoundsSave);
 
   win.webContents.setWindowOpenHandler(({ url }: { url: string }) => {
     if (/^https?:\/\//i.test(url) && !url.startsWith(BASE_URL)) {
@@ -111,6 +231,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.on('close', (event: unknown) => {
+    saveWindowState(win);
     if (!isQuitting && tray) {
       (event as { preventDefault?: () => void }).preventDefault?.();
       win.hide();
@@ -148,7 +269,7 @@ function openOrFocusQuickCapture(prefill?: { title?: string; text?: string }): v
     resizable: true,
     backgroundColor: '#f7f6f2',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.ts'),
+      preload: PRELOAD_PATH,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -249,6 +370,7 @@ if (!singleLock) {
   });
 
   app.whenReady().then(async () => {
+    applySecurityCsp();
     await ensureLocalServer();
     mainWindow = createMainWindow();
     setupTray();

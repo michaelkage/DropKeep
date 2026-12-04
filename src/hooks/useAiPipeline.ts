@@ -13,6 +13,7 @@ import {
   extractAttachmentContent,
   generateEmbedding,
   isRetryableAiError,
+  transcribeAudioMemo,
 } from '../lib/ai';
 import { ensureFolderHierarchy, normalizeFolderPath } from '../lib/folders';
 import { computeTextHash } from '../lib/heuristics';
@@ -136,6 +137,73 @@ export function useAiPipeline({
     [enqueueOfflineAiTask, foldersRef, indexNoteEmbeddingAsync, notesRef, setNotes, settingsRef]
   );
 
+  const transcribeAudioAttachmentAsync = useCallback(
+    async (noteId: string, att: Attachment, file: Blob) => {
+      const targetNote = notesRef.current.find((n) => n.id === noteId);
+      if (!targetNote || targetNote.isEncrypted || att.isEncrypted) return;
+      if (!navigator.onLine) {
+        enqueueOfflineAiTask({ kind: 'transcribe', noteId, attachmentId: att.id });
+        notify('Voice memo saved offline — transcription queued for when online.');
+        return;
+      }
+
+      try {
+        const res = await transcribeAudioMemo({
+          file,
+          name: att.name,
+          mimeType: att.mimeType,
+          proxyPin: settingsRef.current.proxyPin,
+        });
+        if (!res.transcript && !res.summary) return;
+
+        let updatedTitle = '';
+        let updatedContent = '';
+        const sectionParts: string[] = [];
+        if (res.summary) sectionParts.push(`### Voice Memo Summary\n${res.summary}`);
+        if (res.transcript) sectionParts.push(`### Transcript (${att.name})\n${res.transcript}`);
+        const block = sectionParts.join('\n\n');
+
+        setNotes((prev) =>
+          prev.map((n) => {
+            if (n.id !== noteId) return n;
+            const nextContent = n.content.trim()
+              ? `${n.content.trimEnd()}\n\n${block}`
+              : block;
+            updatedTitle = n.title;
+            updatedContent = nextContent;
+            const nextAtts = (n.attachments || []).map((a) =>
+              a.id === att.id
+                ? {
+                    ...a,
+                    extractedText: res.transcript || a.extractedText,
+                    caption: res.summary || a.caption,
+                  }
+                : a
+            );
+            return {
+              ...n,
+              content: nextContent,
+              tags: Array.from(new Set([...(n.tags || []), ...(res.suggestedTags || [])])),
+              attachments: nextAtts,
+              updatedAt: Date.now(),
+            };
+          })
+        );
+
+        notify(`Transcribed voice memo "${att.name}".`);
+        if (updatedContent) {
+          void indexNoteEmbeddingAsync(noteId, updatedTitle, updatedContent);
+        }
+      } catch (err) {
+        if (isRetryableAiError(err)) {
+          enqueueOfflineAiTask({ kind: 'transcribe', noteId, attachmentId: att.id });
+          notify('Audio transcription queued for retry (Gemini busy).');
+        }
+      }
+    },
+    [enqueueOfflineAiTask, indexNoteEmbeddingAsync, notesRef, notify, setNotes, settingsRef]
+  );
+
   const autoClassifyNoteAsync = useCallback(
     async (noteId: string, title: string, content: string, tags: string[], silent = false) => {
       if (!title.trim() && !content.trim()) return;
@@ -232,6 +300,15 @@ export function useAiPipeline({
                 processedCount += 1;
               }
             }
+          } else if (task.kind === 'transcribe' && task.attachmentId) {
+            const att = (note.attachments || []).find((a) => a.id === task.attachmentId);
+            if (att?.localBlobKey && !att.isEncrypted) {
+              const blob = await getAttachmentBlob(att.localBlobKey);
+              if (blob) {
+                await transcribeAudioAttachmentAsync(note.id, att, blob);
+                processedCount += 1;
+              }
+            }
           }
         } catch (err) {
           if (task.attempts < 4) {
@@ -259,6 +336,7 @@ export function useAiPipeline({
     notify,
     offlineAiQueueRef,
     setOfflineAiQueue,
+    transcribeAudioAttachmentAsync,
   ]);
 
   useEffect(() => {
@@ -400,6 +478,7 @@ export function useAiPipeline({
     backfillProgress,
     indexNoteEmbeddingAsync,
     extractAttachmentOcrAsync,
+    transcribeAudioAttachmentAsync,
     autoClassifyNoteAsync,
     handleAutoSortInbox,
     startBackfill,

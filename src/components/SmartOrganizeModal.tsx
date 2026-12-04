@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, FolderInput, GitMerge, Link2, Lock, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { Note, SmartOrganizePlan } from '../types/note';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 interface SmartOrganizeModalProps {
   open: boolean;
@@ -26,6 +27,9 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
   const [selectedMoves, setSelectedMoves] = useState<Set<number>>(new Set());
   const [selectedMerges, setSelectedMerges] = useState<Set<number>>(new Set());
   const [selectedLinks, setSelectedLinks] = useState<Set<number>>(new Set());
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(open, dialogRef);
 
   useEffect(() => {
     if (!plan) return;
@@ -67,6 +71,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="smart-organize-title"

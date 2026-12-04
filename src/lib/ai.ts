@@ -506,6 +506,51 @@ export async function extractAttachmentContent(params: {
   }
 }
 
+export interface AudioTranscriptionResult {
+  transcript: string;
+  summary: string;
+  suggestedTags: string[];
+}
+
+export async function transcribeAudioMemo(params: {
+  file: Blob;
+  name: string;
+  mimeType: string;
+  proxyPin?: string;
+}): Promise<AudioTranscriptionResult> {
+  const { file, name, mimeType, proxyPin } = params;
+  if (file.size > 8 * 1024 * 1024) {
+    throw new GeminiClientError('Voice recording exceeds 8MB transcription limit.', {
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+      retryable: false,
+    });
+  }
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  const base64Data = btoa(bin);
+
+  return fetchAiJson<AudioTranscriptionResult>(
+    '/api/gemini/transcribe-audio',
+    {
+      method: 'POST',
+      headers: buildHeaders(proxyPin),
+      body: JSON.stringify({
+        name,
+        mimeType,
+        base64Data,
+      }),
+    },
+    { maxRetries: 2, baseDelayMs: 900, fallbackMsg: 'Audio transcription failed.' }
+  );
+}
+
 export async function generateEmbedding(
   text: string,
   proxyPin?: string,

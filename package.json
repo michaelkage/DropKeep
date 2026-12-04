@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "main": "electron/main.ts",
+  "main": "dist-electron/main.cjs",
   "bin": {
     "dropkeep": "./src/cli.ts"
   },
@@ -12,9 +12,10 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "electron:dev": "DROPKEEP_SERVER_URL=http://localhost:3000 electron .",
-    "electron:build": "npm run build && electron-builder --config electron-builder.yml",
-    "clean": "rm -rf dist server.js",
+    "electron:compile": "node scripts/build-electron.mjs",
+    "electron:dev": "npm run electron:compile && DROPKEEP_SERVER_URL=http://localhost:3000 electron .",
+    "electron:build": "npm run build && npm run electron:compile && electron-builder --config electron-builder.yml",
+    "clean": "rm -rf dist dist-electron server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "cli": "tsx src/cli.ts"

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -25,6 +25,7 @@ import {
 import type {
   AppSettings,
   Note,
+  QuarantinedRecord,
   StorageDiagnostics,
   SyncConflictRecord,
   SyncOutboxItem,
@@ -36,6 +37,7 @@ import { isVaultSupported } from '../lib/cryptoVault';
 import { computeLineDiff } from '../lib/diff';
 import { formatBytes, formatRelativeTime } from '../lib/heuristics';
 import { getStorageDiagnostics } from '../lib/storage';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsModalProps {
@@ -46,9 +48,12 @@ interface SettingsModalProps {
   user: GoogleSessionUser | null;
   hasDriveToken: boolean;
   syncing: boolean;
+  syncProgress?: { stage: string; completed: number; total: number } | null;
   isVaultLocked: boolean;
   syncConflicts: SyncConflictRecord[];
   syncOutbox: SyncOutboxItem[];
+  quarantinedRecords?: QuarantinedRecord[];
+  onClearQuarantine?: () => void;
   onClose: () => void;
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
   onSignInGoogle: () => void;
@@ -59,6 +64,7 @@ interface SettingsModalProps {
   onDismissConflict: (conflictId: string) => void;
   onSetupVault: (passphrase: string) => Promise<void>;
   onUnlockVault: (passphrase: string) => Promise<boolean>;
+  onRotateVaultPassphrase?: (currentPassphrase: string, newPassphrase: string) => Promise<boolean>;
   onGenerateRecoveryKit?: () => Promise<{ recoveryKey: string; bundle: VaultRecoveryBundle } | null>;
   onUnlockWithRecovery?: (bundleJson: string, recoveryKey: string) => Promise<boolean>;
   onLockVault: () => void;
@@ -110,9 +116,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   user,
   hasDriveToken,
   syncing,
+  syncProgress = null,
   isVaultLocked,
   syncConflicts,
   syncOutbox,
+  quarantinedRecords = [],
+  onClearQuarantine,
   onClose,
   onUpdateSettings,
   onSignInGoogle,
@@ -123,6 +132,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDismissConflict,
   onSetupVault,
   onUnlockVault,
+  onRotateVaultPassphrase,
   onGenerateRecoveryKit,
   onUnlockWithRecovery,
   onLockVault,
@@ -135,6 +145,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onNotify,
 }) => {
   const [vaultPassInput, setVaultPassInput] = useState('');
+  const [currentPassRotate, setCurrentPassRotate] = useState('');
+  const [newPassRotate, setNewPassRotate] = useState('');
   const [vaultBusy, setVaultBusy] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
 
@@ -155,12 +167,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [diagnostics, setDiagnostics] = useState<StorageDiagnostics | null>(null);
   const [cleaningStorage, setCleaningStorage] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(open, dialogRef);
 
   useEffect(() => {
     if (!open) {
       setGeneratedKit(null);
       setRecoveryMode(false);
       setExpandedConflictId(null);
+      setCurrentPassRotate('');
+      setNewPassRotate('');
       return;
     }
     let active = true;
@@ -238,6 +255,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-modal-title"
@@ -327,6 +345,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   )}
                 </div>
+
+                {syncing && syncProgress && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      <span>{syncProgress.stage}</span>
+                      {syncProgress.total > 0 && (
+                        <span>
+                          {syncProgress.completed}/{syncProgress.total}
+                        </span>
+                      )}
+                    </div>
+                    {syncProgress.total > 0 && (
+                      <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-blue-600 transition-all duration-200"
+                          style={{
+                            width: `${Math.min(100, Math.round((syncProgress.completed / syncProgress.total) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <GoogleSignInButton onClick={onSignInGoogle} />
@@ -662,6 +703,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
                     )}
+
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="vault-autolock-select"
+                          className="text-xs font-medium text-slate-700 dark:text-slate-200"
+                        >
+                          Auto-Lock Inactivity Timer
+                        </label>
+                        <select
+                          id="vault-autolock-select"
+                          value={settings.autoLockMinutes ?? 15}
+                          onChange={(e) =>
+                            onUpdateSettings({
+                              autoLockMinutes: Number(e.target.value) as 0 | 5 | 15 | 60,
+                            })
+                          }
+                          className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
+                        >
+                          <option value={0}>Never auto-lock</option>
+                          <option value={5}>5 minutes</option>
+                          <option value={15}>15 minutes</option>
+                          <option value={60}>60 minutes</option>
+                        </select>
+                      </div>
+
+                      {onRotateVaultPassphrase && (
+                        <div className="space-y-1.5 pt-1">
+                          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            Rotate Vault Passphrase (re-encrypts all notes &amp; blobs)
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            <input
+                              type="password"
+                              value={currentPassRotate}
+                              onChange={(e) => setCurrentPassRotate(e.target.value)}
+                              placeholder="Current passphrase"
+                              className="flex-1 min-w-[130px] min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs"
+                            />
+                            <input
+                              type="password"
+                              value={newPassRotate}
+                              onChange={(e) => setNewPassRotate(e.target.value)}
+                              placeholder="New passphrase (min 6 chars)"
+                              className="flex-1 min-w-[150px] min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs"
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                vaultBusy ||
+                                !currentPassRotate ||
+                                newPassRotate.trim().length < 6
+                              }
+                              onClick={async () => {
+                                setVaultBusy(true);
+                                try {
+                                  const ok = await onRotateVaultPassphrase(
+                                    currentPassRotate,
+                                    newPassRotate
+                                  );
+                                  if (ok) {
+                                    setCurrentPassRotate('');
+                                    setNewPassRotate('');
+                                  }
+                                } finally {
+                                  setVaultBusy(false);
+                                }
+                              }}
+                              className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                            >
+                              Rotate Passphrase
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
               </div>
@@ -864,12 +981,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ) : (
               <p className="text-xs text-slate-400">Inspecting local IndexedDB storage...</p>
             )}
+
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-3.5 py-2.5">
+              <div>
+                <label
+                  htmlFor="trash-retention-select"
+                  className="text-xs font-medium text-slate-800 dark:text-slate-100 block"
+                >
+                  Trash Auto-Purge Retention
+                </label>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Automatically permanently delete trashed notes after this window.
+                </p>
+              </div>
+              <select
+                id="trash-retention-select"
+                value={settings.trashRetentionDays ?? 30}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    trashRetentionDays: Number(e.target.value) as 0 | 7 | 30 | 90,
+                  })
+                }
+                className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
+              >
+                <option value={0}>Never auto-purge</option>
+                <option value={7}>7 days</option>
+                <option value={30}>30 days</option>
+                <option value={90}>90 days</option>
+              </select>
+            </div>
+
+            {quarantinedRecords.length > 0 && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/20 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-900 dark:text-amber-200 tabular-nums">
+                    Quarantined Schema Records ({quarantinedRecords.length})
+                  </span>
+                  {onClearQuarantine && (
+                    <button
+                      type="button"
+                      onClick={onClearQuarantine}
+                      className="text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:underline"
+                    >
+                      Clear Quarantine Log
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-1 max-h-32 overflow-y-auto">
+                  {quarantinedRecords.slice(0, 5).map((q) => (
+                    <div
+                      key={q.id}
+                      className="rounded-lg bg-white/80 dark:bg-slate-900 border border-amber-200/70 dark:border-amber-900/60 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        {q.entity}: {q.reason}
+                      </span>
+                      <p className="font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {q.rawPreview}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
 
-          {/* Appearance, Exports & App Install */}
+          {/* Appearance, Reader Typography, Exports & App Install */}
           <section className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
             <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Appearance, Export &amp; App Install
+              Appearance, Reader &amp; Export
             </h3>
             <div className="grid grid-cols-3 gap-2">
               {(
@@ -893,6 +1073,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {label}
                 </button>
               ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Editor Font Size
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['compact', 'default', 'large'] as const).map((scale) => (
+                    <button
+                      key={scale}
+                      type="button"
+                      onClick={() => onUpdateSettings({ readerFontScale: scale })}
+                      className={`min-h-[34px] rounded-lg border text-xs font-medium capitalize ${
+                        (settings.readerFontScale || 'default') === scale
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {scale}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Editor Width
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(['comfortable', 'wide'] as const).map((measure) => (
+                    <button
+                      key={measure}
+                      type="button"
+                      onClick={() => onUpdateSettings({ readerMeasure: measure })}
+                      className={`min-h-[34px] rounded-lg border text-xs font-medium capitalize ${
+                        (settings.readerMeasure || 'comfortable') === measure
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {measure}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="pt-1 flex flex-wrap items-center gap-2.5">

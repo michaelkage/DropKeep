@@ -13,8 +13,10 @@ export interface TakeoutImportSummary {
 
 export async function importGoogleTakeoutFiles(
   files: FileList | File[],
-  existingNotes: Note[]
+  existingNotes: Note[],
+  options?: { dryRun?: boolean }
 ): Promise<TakeoutImportSummary> {
+  const dryRun = Boolean(options?.dryRun);
   const existingHashes = new Set(
     existingNotes.map((n) => n.takeoutSourceHash).filter((h): h is string => Boolean(h))
   );
@@ -56,7 +58,9 @@ export async function importGoogleTakeoutFiles(
         const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
         const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const blobKey = `takeout-${attId}`;
-        await saveAttachmentBlob(blobKey, typedBlob);
+        if (!dryRun) {
+          await saveAttachmentBlob(blobKey, typedBlob);
+        }
         importedAttachments += 1;
         return {
           id: attId,

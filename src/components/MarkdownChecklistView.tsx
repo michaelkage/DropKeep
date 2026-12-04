@@ -1,6 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, CheckSquare, Copy, ExternalLink, Square } from 'lucide-react';
-import { safeExternalUrl } from '../lib/heuristics';
+import {
+  safeExternalUrl,
+  splitHighlightMatches,
+  truncateMarkdownLinesSafe,
+} from '../lib/heuristics';
 
 interface MarkdownChecklistViewProps {
   content: string;
@@ -8,12 +12,38 @@ interface MarkdownChecklistViewProps {
   onMoveChecklistLine?: (lineIndex: number, direction: 'up' | 'down') => void;
   onClearCompleted?: () => void;
   compact?: boolean;
+  highlightTerms?: string[];
 }
 
 const INLINE_TOKEN_RE =
-  /(\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s<>"'`)\]]+|`[^`]+`|\*\*[^*]+\*\*)/g;
+  /(\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s<>"'`)\]]+|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|==[^=]+==|\*[^*\n]+\*|_[^_\n]+_)/g;
 
-function renderInlineTokens(text: string): React.ReactNode[] {
+function renderHighlightedText(
+  text: string,
+  highlightTerms: string[] | undefined,
+  keyPrefix: string
+): React.ReactNode {
+  if (!highlightTerms || highlightTerms.length === 0) return text;
+  const segments = splitHighlightMatches(text, highlightTerms);
+  if (segments.length <= 1 && (!segments[0] || !segments[0].matched)) return text;
+  return segments.map((seg, idx) =>
+    seg.matched ? (
+      <mark
+        key={`${keyPrefix}-hl-${idx}`}
+        className="bg-yellow-200 dark:bg-yellow-700/60 text-slate-900 dark:text-yellow-100 rounded px-0.5"
+      >
+        {seg.text}
+      </mark>
+    ) : (
+      <React.Fragment key={`${keyPrefix}-tx-${idx}`}>{seg.text}</React.Fragment>
+    )
+  );
+}
+
+function renderInlineTokens(
+  text: string,
+  highlightTerms?: string[]
+): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -21,7 +51,8 @@ function renderInlineTokens(text: string): React.ReactNode[] {
 
   while ((match = re.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
+      const plain = text.slice(lastIndex, match.index);
+      parts.push(renderHighlightedText(plain, highlightTerms, `seg-${lastIndex}`));
     }
     const token = match[0];
 
@@ -38,7 +69,7 @@ function renderInlineTokens(text: string): React.ReactNode[] {
             onClick={(e) => e.stopPropagation()}
             className="inline-flex items-center gap-0.5 text-blue-600 dark:text-blue-400 underline decoration-blue-500/40 hover:decoration-blue-600 break-all"
           >
-            {linkMatch[1]}
+            {renderHighlightedText(linkMatch[1], highlightTerms, `lnk-${match.index}`)}
             <ExternalLink className="w-3 h-3 shrink-0 inline" />
           </a>
         );
@@ -79,18 +110,42 @@ function renderInlineTokens(text: string): React.ReactNode[] {
     } else if (token.startsWith('**') && token.endsWith('**')) {
       parts.push(
         <strong key={`${match.index}-bold`} className="font-semibold text-slate-900 dark:text-slate-100">
-          {token.slice(2, -2)}
+          {renderHighlightedText(token.slice(2, -2), highlightTerms, `b-${match.index}`)}
         </strong>
       );
+    } else if (token.startsWith('~~') && token.endsWith('~~')) {
+      parts.push(
+        <del key={`${match.index}-del`} className="line-through text-slate-500 dark:text-slate-400">
+          {renderHighlightedText(token.slice(2, -2), highlightTerms, `del-${match.index}`)}
+        </del>
+      );
+    } else if (token.startsWith('==') && token.endsWith('==')) {
+      parts.push(
+        <mark
+          key={`${match.index}-mark`}
+          className="bg-amber-200/80 dark:bg-amber-700/50 text-slate-900 dark:text-amber-100 px-0.5 rounded"
+        >
+          {renderHighlightedText(token.slice(2, -2), highlightTerms, `mk-${match.index}`)}
+        </mark>
+      );
+    } else if (
+      (token.startsWith('*') && token.endsWith('*') && token.length > 2) ||
+      (token.startsWith('_') && token.endsWith('_') && token.length > 2)
+    ) {
+      parts.push(
+        <em key={`${match.index}-em`} className="italic">
+          {renderHighlightedText(token.slice(1, -1), highlightTerms, `em-${match.index}`)}
+        </em>
+      );
     } else {
-      parts.push(token);
+      parts.push(renderHighlightedText(token, highlightTerms, `tok-${match.index}`));
     }
 
     lastIndex = match.index + token.length;
   }
 
   if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
+    parts.push(renderHighlightedText(text.slice(lastIndex), highlightTerms, `tail-${lastIndex}`));
   }
 
   return parts;
@@ -111,11 +166,15 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
   onMoveChecklistLine,
   onClearCompleted,
   compact = false,
+  highlightTerms,
 }) => {
   const [copiedBlockKey, setCopiedBlockKey] = useState<string | null>(null);
 
   const lines = useMemo(() => content.split('\n'), [content]);
-  const visibleLines = compact ? lines.slice(0, 14) : lines;
+  const visibleLines = useMemo(() => {
+    if (!compact) return lines;
+    return truncateMarkdownLinesSafe(content, 14).text.split('\n');
+  }, [compact, content, lines]);
 
   const checklistStats = useMemo(() => {
     let total = 0;
@@ -230,7 +289,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
                     key={hIdx}
                     className="px-3 py-1.5 font-semibold border-b border-slate-200 dark:border-slate-700"
                   >
-                    {renderInlineTokens(h)}
+                    {renderInlineTokens(h, highlightTerms)}
                   </th>
                 ))}
               </tr>
@@ -243,7 +302,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
                       key={cIdx}
                       className="px-3 py-1.5 text-slate-700 dark:text-slate-300 align-top"
                     >
-                      {renderInlineTokens(row[cIdx] || '')}
+                      {renderInlineTokens(row[cIdx] || '', highlightTerms)}
                     </td>
                   ))}
                 </tr>
@@ -293,7 +352,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
                 : 'text-slate-700 dark:text-slate-200'
             }`}
           >
-            {renderInlineTokens(label)}
+            {renderInlineTokens(label, highlightTerms)}
           </span>
           {!compact && onMoveChecklistLine && (
             <span className="no-print inline-flex items-center gap-0.5 opacity-0 group-hover/chk:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
@@ -337,7 +396,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
           key={`bq-${i}`}
           className="my-1 pl-3 border-l-2 border-slate-300 dark:border-slate-600 text-sm italic text-slate-600 dark:text-slate-300 leading-relaxed break-words"
         >
-          {renderInlineTokens(quoteMatch[1])}
+          {renderInlineTokens(quoteMatch[1], highlightTerms)}
         </blockquote>
       );
       i += 1;
@@ -369,7 +428,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
               : 'text-xs uppercase tracking-wide text-slate-600 dark:text-slate-400 mt-2 mb-0.5'
           }`}
         >
-          {renderInlineTokens(text)}
+          {renderInlineTokens(text, highlightTerms)}
         </div>
       );
       i += 1;
@@ -389,7 +448,9 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
           <span className="text-slate-400 select-none mt-0.5">
             {indentDepth % 2 === 1 ? '◦' : '•'}
           </span>
-          <span className="leading-relaxed break-words">{renderInlineTokens(bulletMatch[2])}</span>
+          <span className="leading-relaxed break-words">
+            {renderInlineTokens(bulletMatch[2], highlightTerms)}
+          </span>
         </div>
       );
       i += 1;
@@ -406,7 +467,7 @@ export const MarkdownChecklistView: React.FC<MarkdownChecklistViewProps> = ({
     // Standard paragraph line
     elements.push(
       <p key={`p-${i}`} className="text-sm leading-relaxed text-slate-700 dark:text-slate-200 break-words">
-        {renderInlineTokens(line)}
+        {renderInlineTokens(line, highlightTerms)}
       </p>
     );
     i += 1;

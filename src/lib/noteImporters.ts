@@ -3,6 +3,7 @@ import type { Attachment, Note, NoteColor } from '../types/note';
 import { computeTextHash } from './heuristics';
 import { normalizeFolderPath } from './folders';
 import { saveAttachmentBlob } from './storage';
+import { validateAndSanitizeNote } from './schemaMigration';
 import { importGoogleTakeoutFiles } from './takeoutImporter';
 import { parseMarkdownNote } from './parsers/markdownParser';
 import { parseCsvNotes } from './parsers/csvParser';
@@ -29,27 +30,59 @@ export interface UnifiedImportSummary {
   newFolders: string[];
 }
 
+export interface ImportPreviewSummary {
+  formatDetected: string;
+  totalNotes: number;
+  duplicateNotes: number;
+  trashedSkipped: number;
+  attachmentCount: number;
+  targetFolders: string[];
+  sampleTitles: string[];
+}
+
 async function storeImportedAsset(params: {
   bytes: Uint8Array;
   fileName: string;
   mimeType: string;
   prefix: string;
   createdAt?: number;
+  dryRun?: boolean;
 }): Promise<Attachment> {
-  const { bytes, fileName, mimeType, prefix, createdAt = Date.now() } = params;
-  const bufCopy = new Uint8Array(bytes.byteLength);
-  bufCopy.set(bytes);
-  const blob = new Blob([bufCopy.buffer], { type: mimeType });
+  const { bytes, fileName, mimeType, prefix, createdAt = Date.now(), dryRun = false } = params;
   const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const blobKey = `${prefix}-${attId}`;
-  await saveAttachmentBlob(blobKey, blob);
+  if (!dryRun) {
+    const bufCopy = new Uint8Array(bytes.byteLength);
+    bufCopy.set(bytes);
+    const blob = new Blob([bufCopy.buffer], { type: mimeType });
+    await saveAttachmentBlob(blobKey, blob);
+  }
   return {
     id: attId,
     name: fileName,
     mimeType,
-    size: blob.size,
+    size: bytes.byteLength,
     localBlobKey: blobKey,
     createdAt,
+  };
+}
+
+export async function previewImportArchive(
+  files: FileList | File[],
+  existingNotes: Note[],
+  sourceHint: ImportSourceFormat = 'auto'
+): Promise<ImportPreviewSummary> {
+  const summary = await importNotesFromAnyAppInternal(files, existingNotes, sourceHint, true);
+  return {
+    formatDetected: summary.formatDetected,
+    totalNotes: summary.importedNotes.length,
+    duplicateNotes: summary.skippedDuplicates,
+    trashedSkipped: summary.skippedTrashed,
+    attachmentCount: summary.importedAttachments,
+    targetFolders: summary.newFolders,
+    sampleTitles: summary.importedNotes
+      .slice(0, 6)
+      .map((n) => n.title?.trim() || n.content.trim().slice(0, 48) || 'Untitled Note'),
   };
 }
 
@@ -57,6 +90,15 @@ export async function importNotesFromAnyApp(
   files: FileList | File[],
   existingNotes: Note[],
   sourceHint: ImportSourceFormat = 'auto'
+): Promise<UnifiedImportSummary> {
+  return importNotesFromAnyAppInternal(files, existingNotes, sourceHint, false);
+}
+
+async function importNotesFromAnyAppInternal(
+  files: FileList | File[],
+  existingNotes: Note[],
+  sourceHint: ImportSourceFormat = 'auto',
+  dryRun = false
 ): Promise<UnifiedImportSummary> {
   const fileArr = Array.from(files);
   const existingHashes = new Set(
@@ -84,7 +126,7 @@ export async function importNotesFromAnyApp(
         xmlText,
         existingHashes,
         onResource: async ({ bytes, mimeType, fileName, createdAt }): Promise<Attachment | null> =>
-          storeImportedAsset({ bytes, fileName, mimeType, prefix: 'enex', createdAt }),
+          storeImportedAsset({ bytes, fileName, mimeType, prefix: 'enex', createdAt, dryRun }),
       });
       importedNotes.push(...res.notes);
       skippedDuplicates += res.skippedDuplicates;
@@ -100,7 +142,7 @@ export async function importNotesFromAnyApp(
         file,
         existingHashes,
         onAsset: async ({ bytes, fileName, mimeType }) =>
-          storeImportedAsset({ bytes, fileName, mimeType, prefix: 'bear' }),
+          storeImportedAsset({ bytes, fileName, mimeType, prefix: 'bear', dryRun }),
       });
       importedNotes.push(...res.notes);
       skippedDuplicates += res.skippedDuplicates;
@@ -200,8 +242,11 @@ export async function importNotesFromAnyApp(
         sourceHint !== 'keep'
       ) {
         detectedFormats.add('DropKeep Backup JSON');
-        const rawNotes = Array.isArray(parsed.notes) ? (parsed.notes as Note[]) : [];
-        for (const n of rawNotes) {
+        const rawNotes = Array.isArray(parsed.notes) ? parsed.notes : [];
+        for (const rawItem of rawNotes) {
+          const check = validateAndSanitizeNote(rawItem);
+          if (!check.ok) continue;
+          const n = check.note;
           if (n.deletedAt) {
             skippedTrashed += 1;
             continue;
@@ -219,10 +264,6 @@ export async function importNotesFromAnyApp(
             ...n,
             folder,
             color: (n.color || 'default') as NoteColor,
-            attachments: n.attachments || [],
-            relatedNoteIds: n.relatedNoteIds || [],
-            history: n.history || [],
-            tags: n.tags || [],
           });
         }
         continue;
@@ -240,8 +281,11 @@ export async function importNotesFromAnyApp(
       const dropkeepJsonEntry = entries.find((e) => e.name.toLowerCase() === 'dropkeep-workspace.json');
       if (dropkeepJsonEntry && sourceHint !== 'keep') {
         detectedFormats.add('DropKeep Workspace (.zip)');
-        const snapshot = JSON.parse(await dropkeepJsonEntry.async('string')) as { notes?: Note[]; folders?: string[] };
-        for (const n of snapshot.notes || []) {
+        const snapshot = JSON.parse(await dropkeepJsonEntry.async('string')) as { notes?: unknown[]; folders?: string[] };
+        for (const rawItem of snapshot.notes || []) {
+          const check = validateAndSanitizeNote(rawItem);
+          if (!check.ok) continue;
+          const n = check.note;
           if (n.deletedAt) {
             skippedTrashed += 1;
             continue;
@@ -270,6 +314,7 @@ export async function importNotesFromAnyApp(
                 mimeType: att.mimeType,
                 prefix: 'dkzip',
                 createdAt: att.createdAt,
+                dryRun,
               });
               restoredAttachments.push({ ...att, localBlobKey: stored.localBlobKey });
               importedAttachments += 1;
@@ -285,9 +330,6 @@ export async function importNotesFromAnyApp(
             folder,
             color: (n.color || 'default') as NoteColor,
             attachments: restoredAttachments,
-            relatedNoteIds: n.relatedNoteIds || [],
-            history: n.history || [],
-            tags: n.tags || [],
           });
         }
         continue;
@@ -367,7 +409,7 @@ export async function importNotesFromAnyApp(
 
   if (keepBatch.length > 0) {
     detectedFormats.add('Google Keep (Takeout)');
-    const keepResult = await importGoogleTakeoutFiles(keepBatch, existingNotes);
+    const keepResult = await importGoogleTakeoutFiles(keepBatch, existingNotes, { dryRun });
     importedNotes.push(...keepResult.importedNotes);
     skippedDuplicates += keepResult.skippedDuplicates;
     skippedTrashed += keepResult.skippedTrashed;

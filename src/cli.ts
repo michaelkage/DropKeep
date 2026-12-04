@@ -7,10 +7,12 @@ import JSZip from 'jszip';
 import { GoogleGenAI, Type } from '@google/genai';
 import type {
   Attachment,
+  EncryptedPayload,
   FolderItem,
   FormatNoteResult,
   Note,
   NoteColor,
+  NoteRecurrence,
   NoteVersion,
   SmartOrganizePlan,
 } from './types/note';
@@ -51,6 +53,8 @@ interface WorkspaceFile {
   folders: FolderItem[];
   notes: Note[];
   purgedNoteIds?: Record<string, number>;
+  vaultSalt?: string;
+  vaultVerifier?: EncryptedPayload;
 }
 
 type CliImportFormat =
@@ -119,6 +123,8 @@ function loadWorkspace(wsPath: string): WorkspaceFile {
         : cloneDefaultFolders(),
     notes: Array.isArray(parsed.notes) ? parsed.notes : [],
     purgedNoteIds: parsed.purgedNoteIds && typeof parsed.purgedNoteIds === 'object' ? parsed.purgedNoteIds : {},
+    vaultSalt: typeof parsed.vaultSalt === 'string' ? parsed.vaultSalt : undefined,
+    vaultVerifier: parsed.vaultVerifier && typeof parsed.vaultVerifier === 'object' ? parsed.vaultVerifier : undefined,
   };
 }
 
@@ -134,8 +140,120 @@ function saveWorkspace(wsPath: string, ws: WorkspaceFile): void {
     folders: ws.folders,
     notes: ws.notes,
     purgedNoteIds: ws.purgedNoteIds || {},
+    ...(ws.vaultSalt ? { vaultSalt: ws.vaultSalt } : {}),
+    ...(ws.vaultVerifier ? { vaultVerifier: ws.vaultVerifier } : {}),
   };
   fs.writeFileSync(wsPath, JSON.stringify(payload, null, 2), 'utf8');
+}
+
+const VAULT_PBKDF2_ITERATIONS = 210_000;
+const VAULT_VERIFIER_PLAINTEXT = 'DROPKEEP_VAULT_OK_V1';
+const VAULT_BINARY_MAGIC = Buffer.from([0x44, 0x4b, 0x45, 0x31]); // 'DKE1'
+const ENCRYPTED_PLACEHOLDER = '[Encrypted Sacred Note]';
+
+function deriveVaultKeyNode(passphrase: string, saltBytes: Buffer): Buffer {
+  return crypto.pbkdf2Sync(passphrase, saltBytes, VAULT_PBKDF2_ITERATIONS, 32, 'sha256');
+}
+
+function encryptVaultTextNode(
+  plaintext: string,
+  passphrase: string,
+  saltBase64?: string
+): EncryptedPayload {
+  const saltBytes = saltBase64 ? Buffer.from(saltBase64, 'base64') : crypto.randomBytes(16);
+  const key = deriveVaultKeyNode(passphrase, saltBytes);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    version: 1,
+    iv: iv.toString('base64'),
+    salt: saltBytes.toString('base64'),
+    ciphertext: Buffer.concat([enc, tag]).toString('base64'),
+  };
+}
+
+function decryptVaultTextNode(payload: EncryptedPayload, passphrase: string): string {
+  const saltBytes = Buffer.from(payload.salt, 'base64');
+  const iv = Buffer.from(payload.iv, 'base64');
+  const raw = Buffer.from(payload.ciphertext, 'base64');
+  if (raw.byteLength < 16) {
+    throw new CliError('Corrupt encrypted payload.', 'VAULT_DECRYPT_FAILED', 1);
+  }
+  const tag = raw.subarray(raw.byteLength - 16);
+  const ciphertext = raw.subarray(0, raw.byteLength - 16);
+  const key = deriveVaultKeyNode(passphrase, saltBytes);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+function isEncryptedVaultBuffer(buf: Buffer): boolean {
+  return buf.byteLength >= 48 && buf.subarray(0, 4).equals(VAULT_BINARY_MAGIC);
+}
+
+function encryptVaultBytesNode(
+  plainBytes: Buffer,
+  passphrase: string,
+  saltBase64?: string
+): Buffer {
+  if (isEncryptedVaultBuffer(plainBytes)) {
+    return Buffer.from(plainBytes);
+  }
+  const saltBytes = saltBase64 ? Buffer.from(saltBase64, 'base64') : crypto.randomBytes(16);
+  const key = deriveVaultKeyNode(passphrase, saltBytes);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plainBytes), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([VAULT_BINARY_MAGIC, saltBytes.subarray(0, 16), iv, enc, tag]);
+}
+
+function decryptVaultBytesNode(encryptedBytes: Buffer, passphrase: string): Buffer {
+  if (!isEncryptedVaultBuffer(encryptedBytes)) {
+    return encryptedBytes;
+  }
+  const saltBytes = encryptedBytes.subarray(4, 20);
+  const iv = encryptedBytes.subarray(20, 32);
+  const body = encryptedBytes.subarray(32);
+  const tag = body.subarray(body.byteLength - 16);
+  const ciphertext = body.subarray(0, body.byteLength - 16);
+  const key = deriveVaultKeyNode(passphrase, saltBytes);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+function verifyVaultPassphraseNode(passphrase: string, verifier: EncryptedPayload): boolean {
+  try {
+    return decryptVaultTextNode(verifier, passphrase) === VAULT_VERIFIER_PLAINTEXT;
+  } catch {
+    return false;
+  }
+}
+
+function guessMimeFromExt(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  const map: Record<string, string> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.pdf': 'application/pdf',
+    '.webm': 'audio/webm',
+    '.wav': 'audio/wav',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+    '.md': 'text/markdown',
+    '.txt': 'text/plain',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+  };
+  return map[ext] || 'application/octet-stream';
 }
 
 function makeVersion(note: Note, reason: NoteVersion['reason']): NoteVersion {
@@ -156,6 +274,57 @@ function readStdinIfDash(val: string | undefined): string {
   return val;
 }
 
+function readStdinStructured(): {
+  title?: string;
+  content?: string;
+  folder?: string;
+  tags?: string[];
+  dueAt?: number | null;
+  recurrence?: NoteRecurrence;
+} {
+  const raw = fs.readFileSync(0, 'utf8');
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      return {
+        title: typeof parsed.title === 'string' ? parsed.title : undefined,
+        content: typeof parsed.content === 'string' ? parsed.content : undefined,
+        folder: typeof parsed.folder === 'string' ? parsed.folder : undefined,
+        tags: Array.isArray(parsed.tags)
+          ? parsed.tags.map((t) => String(t).trim().toLowerCase().replace(/^#/, '')).filter(Boolean)
+          : undefined,
+        dueAt: typeof parsed.dueAt === 'number' || parsed.dueAt === null ? parsed.dueAt : undefined,
+        recurrence:
+          typeof parsed.recurrence === 'string'
+            ? parseRecurrenceFlag(parsed.recurrence)
+            : undefined,
+      };
+    } catch {
+      // Fallback to raw text content
+    }
+  }
+  return { content: raw };
+}
+
+function parseRecurrenceFlag(raw: string | undefined): NoteRecurrence | undefined {
+  if (raw === undefined) return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (
+    clean === 'none' ||
+    clean === 'daily' ||
+    clean === 'weekdays' ||
+    clean === 'weekly' ||
+    clean === 'monthly'
+  ) {
+    return clean;
+  }
+  throw new CliError(
+    `Invalid --recurrence "${raw}". Expected none, daily, weekdays, weekly, or monthly.`,
+    'INVALID_RECURRENCE'
+  );
+}
+
 interface ParsedArgs {
   positionals: string[];
   flags: Map<string, string | boolean>;
@@ -167,6 +336,8 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   const booleanFlags = new Set([
     'json',
+    'stdin',
+    'dry-run',
     'pin',
     'unpin',
     'lock',
@@ -648,21 +819,25 @@ function printHelp(jsonMode: boolean) {
       'list [--folder <path>] [--tag <tag>] [--archived] [--trashed] [--locked] [--upcoming] [--query <q>] [--json]',
       'search <query> [--semantic] [--json]',
       'get <id> [--json]',
-      'add [--title <t>] [--content <text|->] [--folder <path>] [--tags <a,b>] [--due <when>] [--pin] [--lock] [--auto-sort] [--json]',
-      'update <id> [--title <t>] [--content <text|->] [--append <text>] [--folder <path>] [--tags <a,b>] [--due <when>|--clear-due] [--pin|--unpin] [--lock|--unlock] [--archive|--unarchive] [--json]',
+      'add [--title <t>] [--content <text|->] [--stdin] [--folder <path>] [--tags <a,b>] [--due <when>] [--recurrence none|daily|weekdays|weekly|monthly] [--pin] [--lock] [--auto-sort] [--json]',
+      'update <id> [--title <t>] [--content <text|->] [--append <text>] [--stdin] [--folder <path>] [--tags <a,b>] [--due <when>|--clear-due] [--recurrence <mode>] [--pin|--unpin] [--lock|--unlock] [--archive|--unarchive] [--json]',
       'move <id> <folderPath> [--json]',
-      'merge <targetId> <sourceId...> [--json]',
-      'delete <id> [--permanent] [--json]',
+      'merge <targetId> <sourceId...> [--dry-run] [--json]',
+      'delete <id> [--permanent] [--dry-run] [--json]',
       'restore <id> [--version <versionId>] [--json]',
       'history <id> [--json]',
+      'attach list <id> [--json]',
+      'attach add <id> <filePath> [--passphrase <p>] [--json]',
+      'attach extract <id> <attachmentId> <outPath> [--passphrase <p>] [--json]',
+      'vault status|verify|encrypt|decrypt [--passphrase <p>] [--json]',
       'folders list|add|tree|rename [path] [newPath] [--json]',
       'import <path...> [--format auto|keep|markdown|evernote|notion|apple|bear|dropkeep] [--json]',
       'export <outPath> [--format json|zip] [--json]',
       'embed [--json]',
       'format <id> [--apply] [--json]',
-      'clean-all [--folder <path>] [--apply] [--json]',
+      'clean-all [--folder <path>] [--apply] [--dry-run] [--json]',
       'classify <id> [--apply] [--json]',
-      'organize [--apply] [--json]',
+      'organize [--apply] [--dry-run] [--json]',
       'sync [--bridge <url>] [--pin <pin>] [--direction both|push|pull] [--json]',
     ],
   };
@@ -883,18 +1058,24 @@ async function main() {
 
   if (command === 'add') {
     const now = Date.now();
-    const title = getStrFlag(flags, 'title') || '';
-    const content = readStdinIfDash(getStrFlag(flags, 'content'));
+    const stdinData = getBoolFlag(flags, 'stdin') ? readStdinStructured() : {};
+    const title = getStrFlag(flags, 'title') ?? stdinData.title ?? '';
+    const contentFlag = getStrFlag(flags, 'content');
+    const content =
+      contentFlag !== undefined ? readStdinIfDash(contentFlag) : (stdinData.content ?? '');
     if (!title.trim() && !content.trim()) {
-      throw new CliError('Provide --title and/or --content.', 'EMPTY_NOTE');
+      throw new CliError('Provide --title, --content, or --stdin.', 'EMPTY_NOTE');
     }
 
-    let folder = normalizeFolderPath(getStrFlag(flags, 'folder') || 'Inbox');
-    const rawTags = getStrFlag(flags, 'tags') || '';
-    let tags = rawTags
-      .split(',')
-      .map((t) => t.trim().toLowerCase().replace(/^#/, ''))
-      .filter(Boolean);
+    let folder = normalizeFolderPath(getStrFlag(flags, 'folder') || stdinData.folder || 'Inbox');
+    const rawTags = getStrFlag(flags, 'tags');
+    let tags =
+      rawTags !== undefined
+        ? rawTags
+            .split(',')
+            .map((t) => t.trim().toLowerCase().replace(/^#/, ''))
+            .filter(Boolean)
+        : (stdinData.tags || []);
 
     const sacred = looksLikeSacredContent(content);
     const isLocked = getBoolFlag(flags, 'lock');
@@ -903,7 +1084,11 @@ async function main() {
     const dueAt =
       dueFlag !== undefined
         ? parseDueInput(dueFlag)
+        : stdinData.dueAt !== undefined
+        ? stdinData.dueAt
         : extractDueDateFromText(`${title}\n${content}`)?.dueAt ?? null;
+    const recurrence =
+      parseRecurrenceFlag(getStrFlag(flags, 'recurrence')) || stdinData.recurrence || 'none';
 
     if (getBoolFlag(flags, 'auto-sort')) {
       const existingFolders = ws.folders.filter((f) => !f.deletedAt).map((f) => f.name);
@@ -924,6 +1109,7 @@ async function main() {
       isArchived: false,
       isLocked,
       dueAt,
+      recurrence,
       attachments: [],
       relatedNoteIds: [],
       history: [],
@@ -945,7 +1131,9 @@ async function main() {
       },
       [
         `Created ${note.id} in [${note.folder}]${note.isLocked ? ' (Sacred Locked)' : ''}${
-          typeof note.dueAt === 'number' ? ` · Due ${new Date(note.dueAt).toISOString()}` : ''
+          typeof note.dueAt === 'number'
+            ? ` · Due ${new Date(note.dueAt).toISOString()}${note.recurrence && note.recurrence !== 'none' ? ` (${note.recurrence})` : ''}`
+            : ''
         }`,
         sacred.isSacred && !note.isLocked ? `Hint: ${sacred.reason} — consider --lock.` : '',
       ].filter(Boolean),
@@ -961,18 +1149,22 @@ async function main() {
     if (idx < 0) throw new CliError(`Note not found: ${id}`, 'NOT_FOUND');
 
     const note = ws.notes[idx];
-    const nextTitle = getStrFlag(flags, 'title');
+    const stdinData = getBoolFlag(flags, 'stdin') ? readStdinStructured() : {};
+    const nextTitle = getStrFlag(flags, 'title') ?? stdinData.title;
     const nextContentFlag = getStrFlag(flags, 'content');
     const appendFlag = getStrFlag(flags, 'append');
-    const nextFolderFlag = getStrFlag(flags, 'folder');
+    const nextFolderFlag = getStrFlag(flags, 'folder') ?? stdinData.folder;
     const nextTagsFlag = getStrFlag(flags, 'tags');
     const dueFlag = getStrFlag(flags, 'due');
     const clearDue = getBoolFlag(flags, 'clear-due');
+    const recurrenceFlag = parseRecurrenceFlag(getStrFlag(flags, 'recurrence'));
 
     const updatedTitle = nextTitle !== undefined ? nextTitle : note.title;
     let updatedContent = note.content;
     if (nextContentFlag !== undefined) {
       updatedContent = readStdinIfDash(nextContentFlag);
+    } else if (stdinData.content !== undefined && appendFlag === undefined) {
+      updatedContent = stdinData.content;
     }
     if (appendFlag !== undefined) {
       const addText = readStdinIfDash(appendFlag);
@@ -989,12 +1181,16 @@ async function main() {
             .split(',')
             .map((t) => t.trim().toLowerCase().replace(/^#/, ''))
             .filter(Boolean)
+        : stdinData.tags !== undefined
+        ? stdinData.tags
         : note.tags;
 
     const nextDueAt = clearDue
       ? null
       : dueFlag !== undefined
       ? parseDueInput(dueFlag)
+      : stdinData.dueAt !== undefined
+      ? stdinData.dueAt
       : note.dueAt;
 
     const updated: Note = {
@@ -1004,6 +1200,7 @@ async function main() {
       folder,
       tags,
       dueAt: nextDueAt,
+      recurrence: recurrenceFlag ?? stdinData.recurrence ?? note.recurrence,
       remindedAt: dueFlag !== undefined || clearDue ? undefined : note.remindedAt,
       isPinned: getBoolFlag(flags, 'pin') ? true : getBoolFlag(flags, 'unpin') ? false : note.isPinned,
       isLocked: getBoolFlag(flags, 'lock') ? true : getBoolFlag(flags, 'unlock') ? false : note.isLocked,
@@ -1076,12 +1273,32 @@ async function main() {
       throw new CliError('Provide at least one distinct source note ID.', 'MISSING_ARG');
     }
 
+    const dryRun = getBoolFlag(flags, 'dry-run');
     const now = Date.now();
-    target.history = [makeVersion(target, 'merge'), ...(target.history || [])].slice(0, 40);
     const additions = sources
       .map((s) => [s.title.trim(), s.content.trim()].filter(Boolean).join('\n'))
       .filter(Boolean);
-    target.content = [target.content.trim(), ...additions].filter(Boolean).join('\n\n');
+    const mergedContent = [target.content.trim(), ...additions].filter(Boolean).join('\n\n');
+
+    if (dryRun) {
+      printOutput(
+        {
+          ok: true,
+          dryRun: true,
+          targetId: target.id,
+          mergedSourceIds: sources.map((s) => s.id),
+          previewContentLength: mergedContent.length,
+        },
+        [
+          `[dry-run] Would merge ${sources.length} note(s) into ${target.id} (result length ${mergedContent.length} chars).`,
+        ],
+        jsonMode
+      );
+      return;
+    }
+
+    target.history = [makeVersion(target, 'merge'), ...(target.history || [])].slice(0, 40);
+    target.content = mergedContent;
     target.tags = Array.from(new Set([...target.tags, ...sources.flatMap((s) => s.tags)]));
     target.attachments = [...(target.attachments || []), ...sources.flatMap((s) => s.attachments || [])];
     target.updatedAt = now;
@@ -1103,11 +1320,28 @@ async function main() {
 
   if (command === 'delete') {
     const id = positionals[1];
-    if (!id) throw new CliError('Usage: dropkeep delete <id> [--permanent]', 'MISSING_ARG');
+    if (!id) throw new CliError('Usage: dropkeep delete <id> [--permanent] [--dry-run]', 'MISSING_ARG');
     const idx = ws.notes.findIndex((n) => n.id === id);
     if (idx < 0) throw new CliError(`Note not found: ${id}`, 'NOT_FOUND');
 
-    if (getBoolFlag(flags, 'permanent')) {
+    const permanent = getBoolFlag(flags, 'permanent');
+    const dryRun = getBoolFlag(flags, 'dry-run');
+    if (dryRun) {
+      printOutput(
+        {
+          ok: true,
+          dryRun: true,
+          action: permanent ? 'permanent-delete' : 'move-to-trash',
+          noteId: id,
+          title: ws.notes[idx].title,
+        },
+        [`[dry-run] Would ${permanent ? 'permanently delete' : 'move to Trash'} ${id}.`],
+        jsonMode
+      );
+      return;
+    }
+
+    if (permanent) {
       const now = Date.now();
       ws.notes.splice(idx, 1);
       ws.purgedNoteIds = { ...(ws.purgedNoteIds || {}), [id]: now };
@@ -1166,6 +1400,272 @@ async function main() {
     saveWorkspace(wsPath, ws);
     printOutput({ ok: true, restoredFromTrash: id, note: ws.notes[idx] }, [`Restored ${id} from Trash`], jsonMode);
     return;
+  }
+
+  if (command === 'attach') {
+    const sub = positionals[1];
+    const noteId = positionals[2];
+    if (!sub || !noteId) {
+      throw new CliError(
+        'Usage: dropkeep attach <list|add|extract> <noteId> [filePath|attId] [outPath]',
+        'MISSING_ARG'
+      );
+    }
+    const idx = ws.notes.findIndex((n) => n.id === noteId);
+    if (idx < 0) throw new CliError(`Note not found: ${noteId}`, 'NOT_FOUND');
+    const note = ws.notes[idx];
+
+    if (sub === 'list') {
+      const atts = note.attachments || [];
+      printOutput(
+        { ok: true, noteId, count: atts.length, attachments: atts },
+        atts.length === 0
+          ? [`No attachments on ${noteId}.`]
+          : atts.map(
+              (a) =>
+                `${a.id}  ${a.name}  (${a.mimeType}, ${a.size} B)${a.isEncrypted ? ' [DKE1 Encrypted]' : ''}`
+            ),
+        jsonMode
+      );
+      return;
+    }
+
+    if (sub === 'add') {
+      const filePath = positionals[3];
+      if (!filePath) throw new CliError('Usage: dropkeep attach add <noteId> <filePath>', 'MISSING_ARG');
+      const absFile = path.resolve(filePath);
+      if (!fs.existsSync(absFile)) throw new CliError(`File not found: ${filePath}`, 'ENOENT');
+
+      const rawBytes = fs.readFileSync(absFile);
+      const fileName = path.basename(absFile);
+      const mimeType = guessMimeFromExt(fileName);
+      const passphrase = getStrFlag(flags, 'passphrase') || process.env.DROPKEEP_VAULT_PASSPHRASE;
+      const shouldEncrypt = Boolean(note.isEncrypted || (note.isLocked && passphrase));
+
+      if (note.isEncrypted && !passphrase) {
+        throw new CliError(
+          'Note is vault-encrypted; pass --passphrase or DROPKEEP_VAULT_PASSPHRASE to encrypt attachment.',
+          'VAULT_PASSPHRASE_REQUIRED',
+          3
+        );
+      }
+
+      const bytesToStore =
+        shouldEncrypt && passphrase
+          ? encryptVaultBytesNode(rawBytes, passphrase, ws.vaultSalt)
+          : rawBytes;
+      const att = saveNodeAttachment(bytesToStore, fileName, mimeType, Date.now());
+      att.size = rawBytes.byteLength;
+      if (shouldEncrypt && passphrase) {
+        att.isEncrypted = true;
+      }
+
+      ws.notes[idx] = {
+        ...note,
+        attachments: [...(note.attachments || []), att],
+        updatedAt: Date.now(),
+      };
+      saveWorkspace(wsPath, ws);
+      printOutput(
+        { ok: true, noteId, attachment: att },
+        [`Attached ${att.id} (${att.name}, ${att.size} B) to ${noteId}.`],
+        jsonMode
+      );
+      return;
+    }
+
+    if (sub === 'extract') {
+      const attId = positionals[3];
+      const outPath = positionals[4];
+      if (!attId || !outPath) {
+        throw new CliError(
+          'Usage: dropkeep attach extract <noteId> <attachmentId> <outPath> [--passphrase <p>]',
+          'MISSING_ARG'
+        );
+      }
+      const att = (note.attachments || []).find((a) => a.id === attId);
+      if (!att) throw new CliError(`Attachment not found: ${attId}`, 'NOT_FOUND');
+      if (!att.localBlobKey?.startsWith('fs:')) {
+        throw new CliError(`Attachment ${attId} does not have a local disk blob (${att.localBlobKey || 'none'}).`, 'NO_LOCAL_BLOB');
+      }
+      const diskPath = path.join(attachmentsDir, att.localBlobKey.slice(3));
+      if (!fs.existsSync(diskPath)) throw new CliError(`Attachment blob missing on disk: ${diskPath}`, 'ENOENT');
+
+      const rawDiskBytes = fs.readFileSync(diskPath);
+      const needsDecrypt = Boolean(att.isEncrypted || isEncryptedVaultBuffer(rawDiskBytes));
+      let outBytes: Buffer = rawDiskBytes;
+      if (needsDecrypt) {
+        const passphrase = getStrFlag(flags, 'passphrase') || process.env.DROPKEEP_VAULT_PASSPHRASE;
+        if (!passphrase) {
+          throw new CliError(
+            'Attachment is DKE1-encrypted; provide --passphrase or DROPKEEP_VAULT_PASSPHRASE.',
+            'VAULT_PASSPHRASE_REQUIRED',
+            3
+          );
+        }
+        outBytes = Buffer.from(decryptVaultBytesNode(rawDiskBytes, passphrase));
+      }
+
+      const resolvedOut = path.resolve(outPath);
+      const outDir = path.dirname(resolvedOut);
+      if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(resolvedOut, outBytes);
+      printOutput(
+        { ok: true, noteId, attachmentId: attId, extractedTo: resolvedOut, bytes: outBytes.byteLength },
+        [`Extracted ${att.name} (${outBytes.byteLength} B) -> ${resolvedOut}`],
+        jsonMode
+      );
+      return;
+    }
+
+    throw new CliError(`Unknown attach subcommand: ${sub}`, 'UNKNOWN_SUBCOMMAND');
+  }
+
+  if (command === 'vault') {
+    const sub = positionals[1] || 'status';
+    const passphrase = getStrFlag(flags, 'passphrase') || process.env.DROPKEEP_VAULT_PASSPHRASE;
+
+    if (sub === 'status') {
+      const configured = Boolean(ws.vaultVerifier);
+      const lockedNotes = ws.notes.filter((n) => !n.deletedAt && n.isLocked).length;
+      const encryptedNotes = ws.notes.filter((n) => !n.deletedAt && n.isEncrypted).length;
+      const encryptedAtts = ws.notes.reduce(
+        (acc, n) => acc + (n.attachments || []).filter((a) => a.isEncrypted).length,
+        0
+      );
+      printOutput(
+        { ok: true, configured, lockedNotes, encryptedNotes, encryptedAttachments: encryptedAtts },
+        [
+          `Vault configured: ${configured ? 'Yes' : 'No'} | Locked notes: ${lockedNotes} | AES-GCM encrypted notes: ${encryptedNotes} | DKE1 attachments: ${encryptedAtts}`,
+        ],
+        jsonMode
+      );
+      return;
+    }
+
+    if (!passphrase) {
+      throw new CliError(
+        `Provide --passphrase or DROPKEEP_VAULT_PASSPHRASE for vault ${sub}.`,
+        'VAULT_PASSPHRASE_REQUIRED',
+        3
+      );
+    }
+
+    if (sub === 'verify') {
+      if (!ws.vaultVerifier) {
+        throw new CliError('Vault is not configured in this workspace.', 'VAULT_NOT_CONFIGURED');
+      }
+      const valid = verifyVaultPassphraseNode(passphrase, ws.vaultVerifier);
+      if (!valid) {
+        throw new CliError('Invalid Sacred Vault passphrase.', 'VAULT_INVALID_PASSPHRASE', 3);
+      }
+      printOutput({ ok: true, verified: true }, ['Sacred Vault passphrase verified.'], jsonMode);
+      return;
+    }
+
+    if (sub === 'encrypt') {
+      if (passphrase.trim().length < 6) {
+        throw new CliError('Vault passphrase must be at least 6 characters.', 'VAULT_WEAK_PASSPHRASE');
+      }
+      if (ws.vaultVerifier && !verifyVaultPassphraseNode(passphrase, ws.vaultVerifier)) {
+        throw new CliError('Passphrase does not match existing vault verifier.', 'VAULT_INVALID_PASSPHRASE', 3);
+      }
+      if (!ws.vaultVerifier) {
+        const salt = crypto.randomBytes(16).toString('base64');
+        ws.vaultSalt = salt;
+        ws.vaultVerifier = encryptVaultTextNode(VAULT_VERIFIER_PLAINTEXT, passphrase, salt);
+      }
+      let encryptedNotesCount = 0;
+      let encryptedAttsCount = 0;
+      const now = Date.now();
+      for (let i = 0; i < ws.notes.length; i++) {
+        const n = ws.notes[i];
+        if (!n.isLocked) continue;
+        let updatedAtts = n.attachments || [];
+        updatedAtts = updatedAtts.map((att) => {
+          if (att.isEncrypted || !att.localBlobKey?.startsWith('fs:')) return att;
+          const diskPath = path.join(attachmentsDir, att.localBlobKey.slice(3));
+          if (fs.existsSync(diskPath)) {
+            const raw = fs.readFileSync(diskPath);
+            fs.writeFileSync(diskPath, encryptVaultBytesNode(raw, passphrase, ws.vaultSalt));
+            encryptedAttsCount += 1;
+            return { ...att, isEncrypted: true };
+          }
+          return att;
+        });
+
+        if (!n.isEncrypted) {
+          const payload = encryptVaultTextNode(n.content, passphrase, ws.vaultSalt);
+          ws.notes[i] = {
+            ...n,
+            content: ENCRYPTED_PLACEHOLDER,
+            isEncrypted: true,
+            encryptedPayload: payload,
+            attachments: updatedAtts,
+            embedding: undefined,
+            embeddingTextHash: undefined,
+            updatedAt: now,
+          };
+          encryptedNotesCount += 1;
+        } else {
+          ws.notes[i] = { ...n, attachments: updatedAtts };
+        }
+      }
+      saveWorkspace(wsPath, ws);
+      printOutput(
+        { ok: true, encryptedNotesCount, encryptedAttsCount },
+        [`Encrypted ${encryptedNotesCount} locked note(s) and ${encryptedAttsCount} attachment(s).`],
+        jsonMode
+      );
+      return;
+    }
+
+    if (sub === 'decrypt') {
+      if (ws.vaultVerifier && !verifyVaultPassphraseNode(passphrase, ws.vaultVerifier)) {
+        throw new CliError('Invalid Sacred Vault passphrase.', 'VAULT_INVALID_PASSPHRASE', 3);
+      }
+      let decryptedNotesCount = 0;
+      let decryptedAttsCount = 0;
+      const now = Date.now();
+      for (let i = 0; i < ws.notes.length; i++) {
+        const n = ws.notes[i];
+        const updatedAtts = (n.attachments || []).map((att) => {
+          if (!att.isEncrypted || !att.localBlobKey?.startsWith('fs:')) return att;
+          const diskPath = path.join(attachmentsDir, att.localBlobKey.slice(3));
+          if (fs.existsSync(diskPath)) {
+            const raw = fs.readFileSync(diskPath);
+            fs.writeFileSync(diskPath, decryptVaultBytesNode(raw, passphrase));
+            decryptedAttsCount += 1;
+            return { ...att, isEncrypted: false };
+          }
+          return att;
+        });
+
+        if (n.isEncrypted && n.encryptedPayload) {
+          const plain = decryptVaultTextNode(n.encryptedPayload, passphrase);
+          ws.notes[i] = {
+            ...n,
+            content: plain,
+            isEncrypted: false,
+            encryptedPayload: undefined,
+            attachments: updatedAtts,
+            updatedAt: now,
+          };
+          decryptedNotesCount += 1;
+        } else {
+          ws.notes[i] = { ...n, attachments: updatedAtts };
+        }
+      }
+      saveWorkspace(wsPath, ws);
+      printOutput(
+        { ok: true, decryptedNotesCount, decryptedAttsCount },
+        [`Decrypted ${decryptedNotesCount} note(s) and ${decryptedAttsCount} attachment(s).`],
+        jsonMode
+      );
+      return;
+    }
+
+    throw new CliError(`Unknown vault subcommand: ${sub}`, 'UNKNOWN_SUBCOMMAND');
   }
 
   if (command === 'folders') {
@@ -1660,7 +2160,7 @@ async function main() {
 
   if (command === 'clean-all') {
     const folderFilter = getStrFlag(flags, 'folder');
-    const apply = getBoolFlag(flags, 'apply');
+    const apply = getBoolFlag(flags, 'apply') && !getBoolFlag(flags, 'dry-run');
     const existingFolders = ws.folders.filter((f) => !f.deletedAt).map((f) => f.name);
     const { eligible, excludedLockedCount, excludedEncryptedCount } =
       filterEligibleNotesForClean(ws.notes, { folderFilter });
@@ -1770,7 +2270,7 @@ async function main() {
   if (command === 'organize') {
     const existingFolders = ws.folders.filter((f) => !f.deletedAt).map((f) => f.name);
     const plan = await aiOrganizeWorkspace(ws.notes, existingFolders);
-    const apply = getBoolFlag(flags, 'apply');
+    const apply = getBoolFlag(flags, 'apply') && !getBoolFlag(flags, 'dry-run');
 
     if (apply) {
       const now = Date.now();

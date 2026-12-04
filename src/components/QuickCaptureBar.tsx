@@ -5,13 +5,15 @@ import {
   Link2,
   Lock,
   LockOpen,
+  Mic,
   Paperclip,
   Pin,
   Send,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
-import type { DuplicateMatch, FolderItem, Note } from '../types/note';
+import type { DuplicateMatch, FolderItem, Note, NoteRecurrence } from '../types/note';
 import {
   extractDueDateFromText,
   extractUrls,
@@ -21,6 +23,7 @@ import {
 } from '../lib/heuristics';
 import { findTier1Duplicate, findTier2SemanticDuplicate } from '../lib/duplicateDetector';
 import { generateEmbedding } from '../lib/ai';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 
 export interface DraftAttachment {
   id: string;
@@ -34,6 +37,12 @@ function toLocalDateTimeValue(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatDuration(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 interface QuickCaptureBarProps {
@@ -59,6 +68,7 @@ interface QuickCaptureBarProps {
     isPinned: boolean;
     isLocked: boolean;
     dueAt?: number | null;
+    recurrence?: NoteRecurrence;
     files: File[];
   }) => Promise<void>;
   onMergeIntoNote: (
@@ -90,6 +100,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
   const [isLocked, setIsLocked] = useState(false);
   const [userToggledLock, setUserToggledLock] = useState(false);
   const [manualDueAt, setManualDueAt] = useState<number | null>(null);
+  const [recurrence, setRecurrence] = useState<NoteRecurrence>('none');
   const [dueClearedManually, setDueClearedManually] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [draftFiles, setDraftFiles] = useState<DraftAttachment[]>([]);
@@ -101,6 +112,8 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const recorder = useVoiceRecorder();
 
   useEffect(() => {
     if (miniMode) {
@@ -242,6 +255,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
     setIsLocked(false);
     setUserToggledLock(false);
     setManualDueAt(null);
+    setRecurrence('none');
     setDueClearedManually(false);
     setShowDatePicker(false);
     setDismissedIds(new Set());
@@ -254,6 +268,16 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
         ? AUTO_FOLDER_VALUE
         : 'Inbox'
     );
+  };
+
+  const handleToggleVoice = async () => {
+    if (recorder.isRecording) {
+      const file = await recorder.stopRecording();
+      if (file) appendFiles([file]);
+    } else {
+      setExpanded(true);
+      await recorder.startRecording();
+    }
   };
 
   const handleSave = async () => {
@@ -269,6 +293,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
         isPinned,
         isLocked,
         dueAt: effectiveDueAt,
+        recurrence: effectiveDueAt !== null ? recurrence : 'none',
         files: draftFiles.map((d) => d.file),
       });
       resetDraft();
@@ -376,6 +401,12 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
             }`}
           />
 
+          {recorder.error && (
+            <p role="alert" className="mt-2 text-xs text-rose-600 dark:text-rose-400">
+              {recorder.error}
+            </p>
+          )}
+
           {sacredCheck.isSacred && !isLocked && !userToggledLock && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
               <span>{sacredCheck.reason} — keep exact formatting untouched by AI?</span>
@@ -395,12 +426,16 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
           {effectiveDueAt !== null && expanded && (
             <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 px-2.5 py-1 text-xs text-blue-800 dark:text-blue-200">
               <CalendarClock className="w-3.5 h-3.5 shrink-0" />
-              <span>Reminder: {formatDueAt(effectiveDueAt).label}</span>
+              <span>
+                Reminder: {formatDueAt(effectiveDueAt).label}
+                {recurrence !== 'none' ? ` · ${recurrence}` : ''}
+              </span>
               <button
                 type="button"
                 aria-label="Clear reminder"
                 onClick={() => {
                   setManualDueAt(null);
+                  setRecurrence('none');
                   setDueClearedManually(true);
                   setShowDatePicker(false);
                 }}
@@ -412,7 +447,7 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
           )}
 
           {showDatePicker && expanded && (
-            <div className="mt-2 flex items-center gap-2">
+            <div className="mt-2 flex flex-wrap items-center gap-2">
               <input
                 type="datetime-local"
                 aria-label="Set reminder date and time"
@@ -432,6 +467,18 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
                 }}
                 className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-xs text-slate-800 dark:text-slate-100"
               />
+              <select
+                aria-label="Reminder recurrence"
+                value={recurrence}
+                onChange={(e) => setRecurrence(e.target.value as NoteRecurrence)}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-xs text-slate-800 dark:text-slate-100"
+              >
+                <option value="none">Does not repeat</option>
+                <option value="daily">Daily</option>
+                <option value="weekdays">Weekdays (Mon-Fri)</option>
+                <option value="weekly">Weekly</option>
+                <option value="monthly">Monthly</option>
+              </select>
               <button
                 type="button"
                 onClick={() => setShowDatePicker(false)}
@@ -511,6 +558,32 @@ export const QuickCaptureBar: React.FC<QuickCaptureBarProps> = ({
                   e.target.value = '';
                 }}
               />
+
+              {recorder.supported && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleVoice()}
+                  aria-pressed={recorder.isRecording}
+                  title={recorder.isRecording ? 'Stop voice memo' : 'Record voice memo'}
+                  className={`min-h-[40px] px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    recorder.isRecording
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {recorder.isRecording ? (
+                    <>
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      Stop ({formatDuration(recorder.elapsedSec)})
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-3.5 h-3.5" />
+                      Voice
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

@@ -2,8 +2,10 @@ import React, { useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  BellOff,
   CalendarClock,
   Check,
+  CheckCircle2,
   Copy,
   KeyRound,
   Lock,
@@ -13,8 +15,8 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { Attachment, Note, NoteColor } from '../types/note';
-import { formatDueAt, formatRelativeTime } from '../lib/heuristics';
+import type { Attachment, Note, NoteColor, NoteRecurrence } from '../types/note';
+import { formatDueAt, formatRelativeTime, splitHighlightMatches } from '../lib/heuristics';
 import { getChecklistStats } from '../lib/folders';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AttachmentItem } from './AttachmentPreview';
@@ -27,6 +29,13 @@ export const NOTE_COLOR_CLASSES: Record<NoteColor, string> = {
   violet: 'bg-violet-50/70 dark:bg-violet-950/25 border-violet-200/80 dark:border-violet-800/60',
   rose: 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-200/80 dark:border-rose-800/60',
   slate: 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-300/80 dark:border-slate-700',
+};
+
+const RECURRENCE_LABELS: Record<Exclude<NoteRecurrence, 'none'>, string> = {
+  daily: 'Daily',
+  weekdays: 'Weekdays',
+  weekly: 'Weekly',
+  monthly: 'Monthly',
 };
 
 interface NoteCardProps {
@@ -48,9 +57,13 @@ interface NoteCardProps {
   onSelectFolder?: (folderPath: string) => void;
   onSelectTag?: (tag: string) => void;
   onCopyNote?: (note: Note) => void;
+  highlightTerms?: string[];
+  onSnoozeReminder?: (noteId: string, preset: '15m' | '1h' | 'tomorrow9am') => void;
+  onCompleteRecurring?: (noteId: string) => void;
+  trashRetentionDays?: number;
 }
 
-export const NoteCard: React.FC<NoteCardProps> = ({
+const NoteCardInner: React.FC<NoteCardProps> = ({
   note,
   viewMode = 'grid',
   isVaultLocked = false,
@@ -69,6 +82,10 @@ export const NoteCard: React.FC<NoteCardProps> = ({
   onSelectFolder,
   onSelectTag,
   onCopyNote,
+  highlightTerms,
+  onSnoozeReminder,
+  onCompleteRecurring,
+  trashRetentionDays,
 }) => {
   const [copied, setCopied] = useState(false);
   const isTrashed = Boolean(note.deletedAt);
@@ -76,6 +93,17 @@ export const NoteCard: React.FC<NoteCardProps> = ({
   const cardColors = NOTE_COLOR_CLASSES[note.color || 'default'];
   const imageAttachments = (note.attachments || []).filter((a) => a.mimeType.startsWith('image/'));
   const checklist = isCipherLocked ? { total: 0, done: 0 } : getChecklistStats(note.content);
+  const hasDueAt = typeof note.dueAt === 'number' && Number.isFinite(note.dueAt);
+
+  const trashDaysLeft =
+    isTrashed && note.deletedAt && trashRetentionDays && trashRetentionDays > 0
+      ? Math.max(
+          0,
+          Math.ceil(
+            (note.deletedAt + trashRetentionDays * 86_400_000 - Date.now()) / 86_400_000
+          )
+        )
+      : null;
 
   const handleCopyClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -83,6 +111,23 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     onCopyNote?.(note);
     setCopied(true);
     setTimeout(() => setCopied(false), 1400);
+  };
+
+  const renderHighlightedTitle = (title: string) => {
+    if (!highlightTerms || highlightTerms.length === 0) return title;
+    const segments = splitHighlightMatches(title, highlightTerms);
+    return segments.map((seg, idx) =>
+      seg.matched ? (
+        <mark
+          key={idx}
+          className="bg-yellow-200 dark:bg-yellow-700/60 text-slate-900 dark:text-yellow-100 rounded px-0.5"
+        >
+          {seg.text}
+        </mark>
+      ) : (
+        <React.Fragment key={idx}>{seg.text}</React.Fragment>
+      )
+    );
   };
 
   return (
@@ -139,7 +184,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             <div className="min-w-0 flex-1">
               {note.title ? (
                 <h3 className="font-display text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug break-words">
-                  {note.title}
+                  {renderHighlightedTitle(note.title)}
                 </h3>
               ) : (
                 <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
@@ -211,6 +256,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                 <MarkdownChecklistView
                   content={note.content}
                   compact
+                  highlightTerms={highlightTerms}
                   onToggleCheckbox={(lineIdx) => onToggleCheckbox(note.id, lineIdx)}
                 />
               )}
@@ -269,18 +315,29 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               </span>
             </>
           )}
-          {typeof note.dueAt === 'number' && Number.isFinite(note.dueAt) && (
+          {hasDueAt && (
             <>
               <span aria-hidden="true">·</span>
               <span
                 className={`inline-flex items-center gap-1 tabular-nums font-medium ${
-                  note.dueAt < Date.now()
+                  (note.dueAt as number) < Date.now()
                     ? 'text-rose-600 dark:text-rose-400'
                     : 'text-blue-600 dark:text-blue-400'
                 }`}
               >
                 <CalendarClock className="w-3 h-3" />
-                {formatDueAt(note.dueAt).label}
+                {formatDueAt(note.dueAt as number).label}
+                {note.recurrence && note.recurrence !== 'none'
+                  ? ` (${RECURRENCE_LABELS[note.recurrence]})`
+                  : ''}
+              </span>
+            </>
+          )}
+          {trashDaysLeft !== null && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums text-rose-600 dark:text-rose-400">
+                Expires in {trashDaysLeft}d
               </span>
             </>
           )}
@@ -313,6 +370,30 @@ export const NoteCard: React.FC<NoteCardProps> = ({
             </>
           ) : (
             <>
+              {hasDueAt && onSnoozeReminder && (
+                <button
+                  type="button"
+                  onClick={() => onSnoozeReminder(note.id, '1h')}
+                  title="Snooze reminder 1h"
+                  className="min-w-[32px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                >
+                  <BellOff className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {hasDueAt && onCompleteRecurring && (
+                <button
+                  type="button"
+                  onClick={() => onCompleteRecurring(note.id)}
+                  title={
+                    note.recurrence && note.recurrence !== 'none'
+                      ? 'Complete & advance recurrence'
+                      : 'Mark reminder done'
+                  }
+                  className="min-w-[32px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                </button>
+              )}
               {onCopyNote && !isCipherLocked && (
                 <button
                   type="button"
@@ -367,3 +448,5 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     </article>
   );
 };
+
+export const NoteCard = React.memo(NoteCardInner);

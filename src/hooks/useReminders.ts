@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { Note } from '../types/note';
+import { computeNextRecurrence, formatDueAt, getSnoozeTarget } from '../lib/heuristics';
 
 interface UseRemindersParams {
   hydrated: boolean;
@@ -35,6 +36,47 @@ export function useReminders({
       return false;
     }
   }, []);
+
+  const snoozeNoteReminder = useCallback(
+    (noteId: string, preset: '15m' | '1h' | 'tomorrow9am') => {
+      const nextDue = getSnoozeTarget(preset);
+      const now = Date.now();
+      setNotes((prev) =>
+        prev.map((n) =>
+          n.id === noteId ? { ...n, dueAt: nextDue, remindedAt: undefined, updatedAt: now } : n
+        )
+      );
+      const { label } = formatDueAt(nextDue);
+      notify(`Snoozed reminder to ${label}.`);
+    },
+    [notify, setNotes]
+  );
+
+  const completeRecurringReminder = useCallback(
+    (noteId: string) => {
+      const target = notesRef.current.find((n) => n.id === noteId);
+      if (!target) return;
+      const now = Date.now();
+      const nextDue =
+        target.recurrence && target.recurrence !== 'none'
+          ? computeNextRecurrence(target.dueAt || now, target.recurrence, now)
+          : null;
+
+      setNotes((prev) =>
+        prev.map((n) =>
+          n.id === noteId ? { ...n, dueAt: nextDue, remindedAt: undefined, updatedAt: now } : n
+        )
+      );
+
+      if (nextDue) {
+        const { label } = formatDueAt(nextDue);
+        notify(`Completed occurrence · next reminder set for ${label}.`);
+      } else {
+        notify('Reminder marked done.');
+      }
+    },
+    [notesRef, notify, setNotes]
+  );
 
   const checkDueReminders = useCallback(() => {
     const now = Date.now();
@@ -87,11 +129,11 @@ export function useReminders({
       }
 
       notify(`Reminder due: ${title}`, 'info', {
-        label: 'Open Note',
-        onClick: () => onOpenNote(note.id),
+        label: 'Snooze 1h',
+        onClick: () => snoozeNoteReminder(note.id, '1h'),
       });
     }
-  }, [notesRef, notify, onOpenNote, setNotes]);
+  }, [notesRef, notify, onOpenNote, setNotes, snoozeNoteReminder]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -100,5 +142,9 @@ export function useReminders({
     return () => window.clearInterval(timer);
   }, [hydrated, notes, checkDueReminders]);
 
-  return { ensureNotificationPermission };
+  return {
+    ensureNotificationPermission,
+    snoozeNoteReminder,
+    completeRecurringReminder,
+  };
 }

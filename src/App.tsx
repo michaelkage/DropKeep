@@ -147,6 +147,7 @@ export default function App() {
   const [filter, setFilter] = useState<SidebarFilter>({ type: 'all' });
   const [typeFilter, setTypeFilter] = useState<NoteTypeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [showSearchFilters, setShowSearchFilters] = useState(false);
   const [searchEmbeddingState, setSearchEmbeddingState] = useState<{
     query: string;
     vector: number[];
@@ -1977,24 +1978,76 @@ export default function App() {
         </div>
 
         <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-5 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchInputRef}
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search or folder:, tag:, is:locked ( / )"
-            className="w-full min-h-[40px] pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:border-blue-500 focus:outline-none transition-colors"
+            className="w-full min-h-[40px] pl-9 pr-20 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:border-blue-500 focus:outline-none transition-colors"
           />
-          {searchQuery && (
+          <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="Clear search"
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+              onClick={() => setShowSearchFilters((open) => !open)}
+              aria-expanded={showSearchFilters}
+              aria-label="Toggle search filters"
+              className={`rounded-md px-1.5 py-1 text-[10px] font-semibold transition-colors ${showSearchFilters ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300' : 'text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800'}`}
             >
-              <X className="w-3.5 h-3.5" />
+              Filters
             </button>
+          </div>
+          {showSearchFilters && (
+            <div
+              role="group"
+              aria-label="Quick search filters"
+              className="absolute left-0 right-0 top-full z-50 mt-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 shadow-xl"
+            >
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">Filter notes</p>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { query: 'is:pinned', label: 'Pinned' },
+                  { query: 'is:locked', label: 'Locked' },
+                  { query: 'is:encrypted', label: 'Encrypted' },
+                  { query: 'is:local-only', label: 'Local-only' },
+                  { query: 'has:file', label: 'Has file' },
+                  { query: 'has:image', label: 'Has image' },
+                  { query: 'has:audio', label: 'Has audio' },
+                  { query: 'has:url', label: 'Has URL' },
+                  { query: 'type:checklist', label: 'Checklist' },
+                ].map((chip) => {
+                  const active = searchQuery.split(/\\s+/).includes(chip.query);
+                  return (
+                    <button
+                      key={chip.query}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        const tokens = searchQuery.split(/\\s+/).filter(Boolean);
+                        setSearchQuery(active
+                          ? tokens.filter((token) => token !== chip.query).join(' ')
+                          : [...tokens, chip.query].join(' '));
+                      }}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${active ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300' : 'border-slate-200 text-slate-600 hover:border-slate-400 dark:border-slate-700 dark:text-slate-300'}`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[10px] text-slate-400">Combine filters with text, tags, folders and date operators.</p>
+            </div>
           )}
         </div>
 

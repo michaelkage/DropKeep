@@ -92,6 +92,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ConfirmModal } from './components/ConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { AgendaView } from './components/AgendaView';
 
 function makeVersion(note: Note, reason: NoteVersion['reason']): NoteVersion {
   return {
@@ -2380,6 +2381,8 @@ export default function App() {
                     : 'Notes you move here will appear in this view.'}
                 </p>
               </div>
+            ) : filter.type === 'upcoming' ? (
+              <AgendaView notes={filteredNotes} onOpenNote={(n) => setEditingNoteId(n.id)} />
             ) : (
               <div className="space-y-8">
                 {pinnedNotes.length > 0 && (

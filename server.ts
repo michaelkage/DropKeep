@@ -313,6 +313,10 @@ async function startServer() {
   // External capture endpoint for browser extensions, bookmarklets and voice clients.
   // It is protected by the same PIN/session and same-origin checks as the local bridge.
   app.post('/api/capture', rateLimitMiddleware, bridgeCsrfMiddleware, verifyPinMiddleware, (req, res) => {
+    if (!process.env.DROPKEEP_ACCESS_PIN?.trim()) {
+      res.status(503).json({ error: 'Configure DROPKEEP_ACCESS_PIN before enabling external capture.' });
+      return;
+    }
     try {
       const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 300) : '';
       const text = typeof req.body?.text === 'string' ? req.body.text.slice(0, 100_000) : '';

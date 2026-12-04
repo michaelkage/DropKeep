@@ -76,6 +76,7 @@ import {
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
+import { AdvancedNoteTools } from './AdvancedNoteTools';
 import { AttachmentItem } from './AttachmentPreview';
 import { NOTE_COLOR_CLASSES } from './NoteCard';
 
@@ -191,6 +192,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [tagsText, setTagsText] = useState(note.tags.join(', '));
   const [color, setColor] = useState<NoteColor>(note.color || 'default');
   const [isPinned, setIsPinned] = useState(note.isPinned);
+  const [isLocalOnly, setIsLocalOnly] = useState(Boolean(note.isLocalOnly));
   const [isLocked, setIsLocked] = useState(note.isLocked);
   const [dueAt, setDueAt] = useState<number | null>(note.dueAt ?? null);
   const [recurrence, setRecurrence] = useState<NoteRecurrence>(note.recurrence || 'none');
@@ -244,6 +246,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setTagsText(note.tags.join(', '));
     setColor(note.color || 'default');
     setIsPinned(note.isPinned);
+    setIsLocalOnly(Boolean(note.isLocalOnly));
     setIsLocked(note.isLocked);
     setDueAt(note.dueAt ?? null);
     setRecurrence(note.recurrence || 'none');
@@ -326,6 +329,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       tagsText !== note.tags.join(', ') ||
       color !== note.color ||
       isPinned !== note.isPinned ||
+      isLocalOnly !== Boolean(note.isLocalOnly) ||
       isLocked !== note.isLocked ||
       (dueAt ?? null) !== (note.dueAt ?? null) ||
       recurrence !== (note.recurrence || 'none') ||
@@ -345,6 +349,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         color,
         isPinned,
         isLocked,
+        isLocalOnly,
         dueAt,
         recurrence: dueAt !== null ? recurrence : 'none',
         remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
@@ -1562,6 +1567,8 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                     )}
                   </div>
                 )}
+
+                <AdvancedNoteTools content={content} onContentChange={setContent} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} disabled={isCipherLocked || isLocked} />
 
                 {/* Wiki-Links & Slash Command Popover Menus */}
                 {wikiTrigger && wikiCandidates.length > 0 && (

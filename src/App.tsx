@@ -2027,14 +2027,14 @@ export default function App() {
                   { query: 'has:url', label: 'Has URL' },
                   { query: 'type:checklist', label: 'Checklist' },
                 ].map((chip) => {
-                  const active = searchQuery.split(/\\s+/).includes(chip.query);
+                  const active = searchQuery.split(/\s+/).includes(chip.query);
                   return (
                     <button
                       key={chip.query}
                       type="button"
                       aria-pressed={active}
                       onClick={() => {
-                        const tokens = searchQuery.split(/\\s+/).filter(Boolean);
+                        const tokens = searchQuery.split(/\s+/).filter(Boolean);
                         setSearchQuery(active
                           ? tokens.filter((token) => token !== chip.query).join(' ')
                           : [...tokens, chip.query].join(' '));

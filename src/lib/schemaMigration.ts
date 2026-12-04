@@ -224,6 +224,9 @@ export function validateAndSanitizeNote(
             : {}),
         } }
       : {}),
+    ...(typeof r.locationRemindedAt === 'number' && Number.isFinite(r.locationRemindedAt)
+      ? { locationRemindedAt: r.locationRemindedAt }
+      : {}),
     ...(Array.isArray(r.transcriptSegments)
       ? { transcriptSegments: r.transcriptSegments.slice(0, 5000).flatMap((segment, index) => {
           if (!segment || typeof segment !== 'object') return [];

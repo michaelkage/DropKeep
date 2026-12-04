@@ -1121,6 +1121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
+            <BookmarkletSetup onNotify={onNotify} />
             <div className="pt-1 flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
@@ -1140,7 +1141,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {exportingZip ? 'Packaging ZIP...' : 'Export Workspace (.zip)'}
                 </button>
               )}
-              <BookmarkletSetup onNotify={onNotify} />
               <PWAInstallButton />
             </div>
           </section>

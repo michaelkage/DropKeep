@@ -77,6 +77,7 @@ import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
 import { AdvancedNoteTools } from './AdvancedNoteTools';
+import { extractInternalLinkTitles } from '../lib/advancedWorkspace';
 import { DrawingCanvas } from './DrawingCanvas';
 import { AttachmentItem } from './AttachmentPreview';
 import { NOTE_COLOR_CLASSES } from './NoteCard';
@@ -231,7 +232,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
 
   // Wiki-link & slash-command popovers inside editor textarea
-  const [wikiTrigger, setWikiTrigger] = useState<{ start: number; query: string } | null>(null);
+  const [wikiTrigger, setWikiTrigger] = useState<{ start: number; query: string; syntax?: 'wiki' | 'mention' } | null>(null);
   const [slashTrigger, setSlashTrigger] = useState<{ start: number; query: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -312,7 +313,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const normalizedFolder = normalizeFolderPath(folder);
 
   const syncWikiLinkIds = (textVal: string, currentIds: string[]): string[] => {
-    const titles = extractWikiLinks(textVal).map((t) => t.toLowerCase());
+    const titles = extractInternalLinkTitles(textVal).map((t) => t.toLowerCase());
     if (titles.length === 0) return currentIds;
     const set = new Set(currentIds);
     for (const candidate of allNotes) {
@@ -419,6 +420,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setWikiTrigger({
         start: cursorPos - wikiMatch[0].length,
         query: wikiMatch[1].toLowerCase(),
+        syntax: 'wiki',
+      });
+      setSlashTrigger(null);
+      return;
+    }
+    const mentionMatch = /(?:^|\\s)@([^\\s]*)$/.exec(before);
+    if (mentionMatch) {
+      const atOffset = mentionMatch[0].lastIndexOf('@');
+      setWikiTrigger({
+        start: cursorPos - mentionMatch[0].length + atOffset,
+        query: mentionMatch[1].toLowerCase(),
+        syntax: 'mention',
       });
       setSlashTrigger(null);
       return;
@@ -462,7 +475,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (!wikiTrigger || !el) return;
     const pos = el.selectionStart ?? content.length;
     const linkTitle = target.title.trim() || 'Untitled Note';
-    const insertion = `[[${linkTitle}]]`;
+    const insertion = wikiTrigger.syntax === 'mention' ? `@${linkTitle}` : `[[${linkTitle}]]`;
     const nextVal = content.slice(0, wikiTrigger.start) + insertion + content.slice(pos);
     const nextPos = wikiTrigger.start + insertion.length;
     const nextRelated = Array.from(new Set([...relatedNoteIds, target.id]));

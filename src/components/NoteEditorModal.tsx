@@ -425,7 +425,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setSlashTrigger(null);
       return;
     }
-    const mentionMatch = /(?:^|\\s)@([^\\s]*)$/.exec(before);
+    const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(before);
     if (mentionMatch) {
       const atOffset = mentionMatch[0].lastIndexOf('@');
       setWikiTrigger({

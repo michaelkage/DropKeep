@@ -192,6 +192,18 @@ export function buildStandaloneHtmlNote(note: Note): string {
 </html>\n`;
 }
 
+export function buildStandaloneHtmlWorkspace(notes: Note[]): string {
+  const sections = notes.filter((note) => !note.deletedAt).map((note) => {
+    const title = note.title?.trim() || 'Untitled Note';
+    const body = note.isEncrypted
+      ? '<p><em>Sacred Vault encrypted note. Decrypt inside DropKeep to read plaintext.</em></p>'
+      : renderBasicMarkdownHtml(note.content || '');
+    const tags = (note.tags || []).map((tag) => '<span class="tag">#' + escapeHtml(tag) + '</span>').join(' ');
+    return '<article><header><h1>' + escapeHtml(title) + '</h1><div class="meta">' + escapeHtml(normalizeFolderPath(note.folder || 'Inbox')) + ' · ' + escapeHtml(new Date(note.updatedAt).toLocaleString()) + ' ' + tags + '</div></header><main>' + body + '</main></article>';
+  }).join('<div class="page-break"></div>');
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DropKeep selected notes</title><style>body{font-family:Arial,sans-serif;color:#1e293b;max-width:800px;margin:32px auto;padding:0 24px;line-height:1.6}article{break-after:page;margin-bottom:48px}header{border-bottom:1px solid #ddd;margin-bottom:20px}h1{font-size:24px}.meta,.tag{font-size:12px;color:#64748b}pre{background:#0f172a;color:#fff;padding:14px;border-radius:8px;white-space:pre-wrap}code{font-family:monospace}.checklist{display:flex;gap:8px}.done{text-decoration:line-through;color:#94a3b8}.page-break{break-after:page}@media print{body{margin:0 auto}.page-break{break-after:page}}</style></head><body>' + sections + '</body></html>';
+}
+
 export async function exportWorkspaceZipArchive(params: {
   notes: Note[];
   folders: string[];

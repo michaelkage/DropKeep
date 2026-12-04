@@ -504,6 +504,33 @@ export default function App() {
     return () => window.removeEventListener('focus', onFocus);
   }, [checkShareTarget]);
 
+  // Browser bookmarklet capture handoff
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('capture') !== '1') return;
+
+    const title = (url.searchParams.get('captureTitle') || '').slice(0, 500);
+    const selectedText = (url.searchParams.get('captureText') || '').slice(0, 20_000);
+    const rawPageUrl = (url.searchParams.get('captureUrl') || '').slice(0, 4_000);
+    let safePageUrl = '';
+    try {
+      const parsedPageUrl = new URL(rawPageUrl);
+      if (parsedPageUrl.protocol === 'http:' || parsedPageUrl.protocol === 'https:') {
+        safePageUrl = parsedPageUrl.toString();
+      }
+    } catch {
+      // Ignore invalid page URLs; selected text can still be captured.
+    }
+    const content = [selectedText.trim(), safePageUrl].filter(Boolean).join('\n\n');
+    if (title || content) {
+      setSharedDraft({ title, content, files: [], token: Date.now() });
+      notify('Page capture loaded. Review it in Quick Capture before saving.');
+    }
+
+    ['capture', 'captureTitle', 'captureText', 'captureUrl'].forEach((key) => url.searchParams.delete(key));
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+  }, [notify]);
+
   // Create Note (M5 encrypted attachments + M9 audio transcription + M10 recurrence + M3 auto-close quick capture)
   const handleCreateNote = async (params: {
     title: string;

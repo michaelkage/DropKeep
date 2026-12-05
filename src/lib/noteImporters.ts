@@ -299,7 +299,7 @@ async function importNotesFromAnyAppInternal(
         const isFullBackup = snapshot.kind === 'full-backup' && (snapshot.version || 0) >= 3;
 
         if (isFullBackup && !dryRun) {
-          const folderRecords = (snapshot.folderRecords || [])
+          const folderRecords = (Array.isArray(snapshot.folderRecords) ? snapshot.folderRecords : [])
             .map((raw) => validateFolderItem(raw))
             .filter((result): result is { ok: true; folder: FolderItem } => result.ok)
             .map((result) => result.folder);

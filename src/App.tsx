@@ -1192,7 +1192,7 @@ export default function App() {
       version: 1,
       exportedAt: new Date().toISOString(),
       folders,
-      notes,
+      notes: notes.map((note) => note.isEncrypted ? { ...note, history: [] } : note),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);

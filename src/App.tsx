@@ -46,6 +46,7 @@ import {
   deleteAttachmentBlob,
   deleteNotePartitions,
   getAttachmentBlob,
+  loadNoteHistory,
   saveAttachmentBlob,
 } from './lib/storage';
 import {
@@ -1210,8 +1211,12 @@ export default function App() {
     try {
       const zipRes = await exportWorkspaceZipArchive({
         notes: resolvedNotes,
-        folders: folders.filter((f) => !f.deletedAt).map((f) => f.name),
+        folders: folders.map((folder) => folder.name),
+        folderRecords: folders,
+        settings,
         purgedNoteIds: purgedIds,
+        includeTrash: true,
+        readNoteHistory: loadNoteHistory,
       });
       const url = URL.createObjectURL(zipRes.blob);
       const a = document.createElement('a');
@@ -1247,7 +1252,8 @@ export default function App() {
     setImportingNotes(true);
     try {
       const result = await importNotesFromAnyApp(files, notes, format);
-      if (result.importedNotes.length === 0) {
+      const hasWorkspaceRestore = Boolean(result.workspaceRestore);
+      if (result.importedNotes.length === 0 && !hasWorkspaceRestore) {
         notify(
           result.skippedDuplicates > 0
             ? `No new notes added (${result.skippedDuplicates} duplicates skipped).`
@@ -1256,9 +1262,44 @@ export default function App() {
         return;
       }
 
-      const nextNotes = [...result.importedNotes, ...notes];
-      setNotes(nextNotes);
-      if (result.newFolders.length > 0) {
+      const nextNotes = result.importedNotes.length > 0
+        ? [...result.importedNotes, ...notes]
+        : notes;
+      if (result.importedNotes.length > 0) {
+        setNotes(nextNotes);
+      }
+
+      if (result.workspaceRestore) {
+        const restore = result.workspaceRestore;
+        if (restore.folderRecords.length > 0) {
+          setFolders((prev) => {
+            const byId = new Map(prev.map((folder) => [folder.id, folder]));
+            for (const folder of restore.folderRecords) {
+              byId.set(folder.id, folder);
+            }
+            return Array.from(byId.values());
+          });
+        } else if (result.newFolders.length > 0) {
+          setFolders((prev) => ensureFolderHierarchy(result.newFolders, prev));
+        }
+        if (Object.keys(restore.purgedNoteIds).length > 0) {
+          setPurgedIds((prev) => {
+            const merged = { ...prev };
+            for (const [id, timestamp] of Object.entries(restore.purgedNoteIds)) {
+              merged[id] = Math.max(merged[id] || 0, timestamp);
+            }
+            return merged;
+          });
+        }
+        if (Object.keys(restore.settings).length > 0) {
+          setSettings((prev) => ({
+            ...prev,
+            ...restore.settings,
+            // A portable archive must never replace this device's API access PIN.
+            proxyPin: prev.proxyPin,
+          }));
+        }
+      } else if (result.newFolders.length > 0) {
         setFolders((prev) => ensureFolderHierarchy(result.newFolders, prev));
       }
 
@@ -1266,7 +1307,9 @@ export default function App() {
         `Imported ${result.importedNotes.length} notes from ${result.formatDetected} (${result.importedAttachments} files, ${result.skippedDuplicates} duplicates skipped).`
       );
 
-      void startBackfill(nextNotes);
+      if (result.importedNotes.length > 0) {
+        void startBackfill(nextNotes);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to parse selected import files.', 'error');
     } finally {

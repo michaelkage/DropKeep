@@ -242,17 +242,18 @@ export async function exportWorkspaceZipArchive(params: {
       historyCount: Math.max(note.historyCount || 0, fullHistory.length),
     });
 
-    if (note.deletedAt) continue;
-    const folderDir = sanitizeZipFolderPath(note.folder || 'Inbox');
-    const baseName = sanitizeZipSegment(note.title || note.id, note.id);
-    let candidatePath = `${folderDir}/${baseName}.md`;
-    let suffix = 2;
-    while (usedPaths.has(candidatePath.toLowerCase())) {
-      candidatePath = `${folderDir}/${baseName} (${suffix}).md`;
-      suffix += 1;
+    if (!note.deletedAt) {
+      const folderDir = sanitizeZipFolderPath(note.folder || 'Inbox');
+      const baseName = sanitizeZipSegment(note.title || note.id, note.id);
+      let candidatePath = `${folderDir}/${baseName}.md`;
+      let suffix = 2;
+      while (usedPaths.has(candidatePath.toLowerCase())) {
+        candidatePath = `${folderDir}/${baseName} (${suffix}).md`;
+        suffix += 1;
+      }
+      usedPaths.add(candidatePath.toLowerCase());
+      zip.file(candidatePath, buildMarkdownWithFrontmatter(note));
     }
-    usedPaths.add(candidatePath.toLowerCase());
-    zip.file(candidatePath, buildMarkdownWithFrontmatter(note));
 
     for (const att of note.attachments || []) {
       if (!att.localBlobKey) continue;

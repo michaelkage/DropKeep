@@ -218,6 +218,56 @@ function startBridgeFileWatcher() {
 
 async function startServer() {
   const app = express();
+
+  // Allow a separately hosted static frontend (for example GitHub Pages) to use
+  // this API only when its exact origin is explicitly allow-listed.
+  const allowedFrontendOrigins = new Set(
+    (process.env.DROPKEEP_CORS_ORIGINS || '')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+  app.use((req, res, next) => {
+    const origin = req.header('origin');
+    if (!origin) {
+      next();
+      return;
+    }
+
+    const requestHost = req.header('x-forwarded-host') || req.header('host');
+    let isSameOrigin = false;
+    try {
+      isSameOrigin = Boolean(requestHost) && new URL(origin).host === requestHost;
+    } catch {
+      isSameOrigin = false;
+    }
+    if (isSameOrigin) {
+      next();
+      return;
+    }
+
+    if (!allowedFrontendOrigins.has(origin)) {
+      res.status(403).json({ error: 'Frontend origin is not allowed.' });
+      return;
+    }
+
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Requested-With, X-DropKeep-Pin, Authorization'
+    );
+    res.setHeader('Access-Control-Max-Age', '600');
+    res.vary('Origin');
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (req, res) => {

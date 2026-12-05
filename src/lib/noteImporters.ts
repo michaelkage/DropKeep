@@ -371,13 +371,19 @@ async function importNotesFromAnyAppInternal(
                 typeof view.id !== 'string' || typeof view.name !== 'string' ||
                 typeof view.query !== 'string' || typeof view.createdAt !== 'number'
               ) return [];
+              const filterType = ['all', 'upcoming', 'folder', 'tag', 'archived', 'trash'].includes(String(view.filterType))
+                ? (view.filterType as 'all' | 'upcoming' | 'folder' | 'tag' | 'archived' | 'trash')
+                : undefined;
+              const typeFilter = ['all', 'checklists', 'locked', 'attachments'].includes(String(view.typeFilter))
+                ? (view.typeFilter as 'all' | 'checklists' | 'locked' | 'attachments')
+                : undefined;
               return [{
                 id: view.id.slice(0, 160),
                 name: view.name.slice(0, 120),
                 query: view.query.slice(0, 1000),
-                ...(typeof view.filterType === 'string' ? { filterType: view.filterType as AppSettings['savedViews'] extends Array<infer T> ? T extends { filterType?: infer F } ? F : never : never } : {}),
+                ...(filterType ? { filterType } : {}),
                 ...(typeof view.filterValue === 'string' ? { filterValue: view.filterValue.slice(0, 500) } : {}),
-                ...(typeof view.typeFilter === 'string' ? { typeFilter: view.typeFilter as 'all' | 'checklists' | 'locked' | 'attachments' } : {}),
+                ...(typeFilter ? { typeFilter } : {}),
                 createdAt: view.createdAt,
               }];
             });

@@ -19,6 +19,7 @@ const makeNote = (id: string, overrides: Partial<Note> = {}): Note => ({
     mimeType: 'text/plain',
     size: 4,
     localBlobKey: `blob-${id}`,
+    driveFileId: `drive-${id}`,
     createdAt: 100,
   }],
   relatedNoteIds: [],
@@ -66,6 +67,7 @@ describe('portable full workspace backup', () => {
     expect(snapshot.notes.map((note: Note) => note.id)).toEqual(['active-note', 'trashed-note']);
     expect(snapshot.notes[0].history).toEqual(history);
     expect(snapshot.notes[1].deletedAt).toBe(300);
+    expect(snapshot.notes[0].attachments[0].driveFileId).toBeUndefined();
     expect(snapshot.folderRecords).toEqual(folderRecords);
     expect(snapshot.purgedNoteIds).toEqual({ 'purged-note': 400 });
     expect(snapshot.settings).toEqual({ theme: 'dark' });

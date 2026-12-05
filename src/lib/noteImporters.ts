@@ -422,10 +422,10 @@ async function importNotesFromAnyAppInternal(
                 createdAt: att.createdAt,
                 dryRun,
               });
-              restoredAttachments.push({ ...att, localBlobKey: stored.localBlobKey });
+              restoredAttachments.push({ ...att, localBlobKey: stored.localBlobKey, driveFileId: undefined });
               importedAttachments += 1;
             } else {
-              restoredAttachments.push(att);
+              restoredAttachments.push({ ...att, localBlobKey: undefined, driveFileId: undefined });
             }
           }
 

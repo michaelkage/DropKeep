@@ -242,6 +242,7 @@ export async function exportWorkspaceZipArchive(params: {
         : note.history || [];
     snapshotNotes.push({
       ...note,
+      content: note.isEncrypted ? '[Encrypted Sacred Note]' : note.content,
       history: fullHistory,
       historyCount: Math.max(note.historyCount || 0, fullHistory.length),
     });

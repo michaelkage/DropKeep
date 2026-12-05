@@ -243,6 +243,7 @@ export async function exportWorkspaceZipArchive(params: {
     snapshotNotes.push({
       ...note,
       content: note.isEncrypted ? '[Encrypted Sacred Note]' : note.content,
+      attachments: (note.attachments || []).map((attachment) => ({ ...attachment, driveFileId: undefined })),
       history: fullHistory,
       historyCount: Math.max(note.historyCount || 0, fullHistory.length),
     });
@@ -278,7 +279,12 @@ export async function exportWorkspaceZipArchive(params: {
 
   // The JSON snapshot is authoritative for a lossless restore; Markdown files are for portability.
   const safeSettings = settings ? { ...settings } : undefined;
-  if (safeSettings) delete safeSettings.proxyPin;
+  if (safeSettings) {
+    delete safeSettings.proxyPin;
+    delete safeSettings.lastSyncedAt;
+    delete safeSettings.lastSyncedSnapshotHash;
+    delete safeSettings.lastRemoteModifiedTime;
+  }
 
   const workspaceSnapshot = {
     app: 'DropKeep',

@@ -55,6 +55,7 @@ declare const self: {
   __WB_MANIFEST: Array<PrecacheEntry | string>;
   skipWaiting(): Promise<void>;
   registration?: ServiceWorkerRegistration;
+  location: { href: string };
   clients: {
     matchAll(options?: { type?: string; includeUncontrolled?: boolean }): Promise<SwClient[]>;
     openWindow?: (url: string) => Promise<SwClient | null>;
@@ -74,7 +75,9 @@ precacheAndRoute(self.__WB_MANIFEST);
 
 self.addEventListener('fetch', (event: SwFetchEvent) => {
   const url = new URL(event.request.url);
-  if (url.pathname === '/share-target' && event.request.method === 'POST') {
+  const appScope = self.registration?.scope || new URL('./', self.location.href).href;
+  const shareTargetPath = new URL('share-target', appScope).pathname;
+  if (url.pathname === shareTargetPath && event.request.method === 'POST') {
     event.respondWith(
       (async () => {
         try {
@@ -110,7 +113,7 @@ self.addEventListener('fetch', (event: SwFetchEvent) => {
         } catch (err) {
           console.error('Share target handling error:', err);
         }
-        return Response.redirect('/?shared=1', 303);
+        return Response.redirect(new URL('?shared=1', appScope).toString(), 303);
       })()
     );
   }
@@ -140,7 +143,13 @@ self.addEventListener('message', (event: SwMessageEvent) => {
     self.registration.showNotification(title, {
       body,
       tag: noteId ? `dropkeep-due-${noteId}` : 'dropkeep-due',
-      data: { noteId, url: noteId ? `/?filter=upcoming&noteId=${encodeURIComponent(noteId)}` : '/?filter=upcoming' },
+      data: {
+        noteId,
+        url: new URL(
+          noteId ? `?filter=upcoming&noteId=${encodeURIComponent(noteId)}` : '?filter=upcoming',
+          self.registration?.scope || new URL('./', self.location.href).href
+        ).toString(),
+      },
     }).catch(() => undefined);
   }
 });
@@ -148,7 +157,10 @@ self.addEventListener('message', (event: SwMessageEvent) => {
 self.addEventListener('notificationclick', (event: SwNotificationEvent) => {
   event.notification?.close();
   const noteId = event.notification?.data?.noteId;
-  const targetUrl = event.notification?.data?.url || '/?filter=upcoming';
+  const targetUrl = event.notification?.data?.url || new URL(
+    '?filter=upcoming',
+    self.registration?.scope || new URL('./', self.location.href).href
+  ).toString();
 
   event.waitUntil(
     (async () => {

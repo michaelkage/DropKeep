@@ -62,7 +62,7 @@ const SOURCES: Array<{
     id: 'dropkeep',
     label: 'DropKeep Workspace (.zip / .json)',
     accept: '.zip,.json,application/zip,application/json',
-    detail: 'Loads a DropKeep .zip workspace archive (with attachments) or dropkeep-workspace.json backup snapshot.',
+    detail: 'Restores a DropKeep full ZIP backup, including trash, note history, folder metadata, safe preferences, deletion markers and attachment blobs.',
   },
 ];
 

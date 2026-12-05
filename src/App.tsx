@@ -46,6 +46,7 @@ import {
   deleteAttachmentBlob,
   deleteNotePartitions,
   getAttachmentBlob,
+  loadNoteHistory,
   saveAttachmentBlob,
 } from './lib/storage';
 import {
@@ -71,7 +72,7 @@ import {
   type NoteTypeFilter,
 } from './lib/folders';
 import { importNotesFromAnyApp, type ImportSourceFormat } from './lib/noteImporters';
-import { exportWorkspaceZipArchive } from './lib/workspaceExporter';
+import { buildStandaloneHtmlWorkspace, exportWorkspaceZipArchive } from './lib/workspaceExporter';
 import { parseSearchQuery, searchNotesHybrid } from './lib/searchEngine';
 import { useWorkspaceStore } from './hooks/useWorkspaceStore';
 import { ENCRYPTED_PLACEHOLDER, useSacredVault } from './hooks/useSacredVault';
@@ -92,6 +93,8 @@ import { CommandPalette } from './components/CommandPalette';
 import { ConfirmModal } from './components/ConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { duplicateNote } from './lib/advancedWorkspace';
+import { AgendaView } from './components/AgendaView';
 
 function makeVersion(note: Note, reason: NoteVersion['reason']): NoteVersion {
   return {
@@ -145,6 +148,7 @@ export default function App() {
   const [filter, setFilter] = useState<SidebarFilter>({ type: 'all' });
   const [typeFilter, setTypeFilter] = useState<NoteTypeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [showSearchFilters, setShowSearchFilters] = useState(false);
   const [searchEmbeddingState, setSearchEmbeddingState] = useState<{
     query: string;
     vector: number[];
@@ -381,7 +385,7 @@ export default function App() {
   const lastRetentionCheckRef = useRef<string>('');
   useEffect(() => {
     if (!hydrated) return;
-    const days = settings.trashRetentionDays ?? 30;
+    const days = settings.trashRetentionDays ?? 7;
     if (!days || days <= 0) return;
     const checkKey = `${days}`;
     if (lastRetentionCheckRef.current === checkKey && notesRef.current.every((n) => !n.deletedAt || n.deletedAt + days * 86_400_000 >= Date.now())) {
@@ -500,6 +504,33 @@ export default function App() {
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [checkShareTarget]);
+
+  // Browser bookmarklet capture handoff
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('capture') !== '1') return;
+
+    const title = (url.searchParams.get('captureTitle') || '').slice(0, 500);
+    const selectedText = (url.searchParams.get('captureText') || '').slice(0, 20_000);
+    const rawPageUrl = (url.searchParams.get('captureUrl') || '').slice(0, 4_000);
+    let safePageUrl = '';
+    try {
+      const parsedPageUrl = new URL(rawPageUrl);
+      if (parsedPageUrl.protocol === 'http:' || parsedPageUrl.protocol === 'https:') {
+        safePageUrl = parsedPageUrl.toString();
+      }
+    } catch {
+      // Ignore invalid page URLs; selected text can still be captured.
+    }
+    const content = [selectedText.trim(), safePageUrl].filter(Boolean).join('\n\n');
+    if (title || content) {
+      setSharedDraft({ title, content, files: [], token: Date.now() });
+      notify('Page capture loaded. Review it in Quick Capture before saving.');
+    }
+
+    ['capture', 'captureTitle', 'captureText', 'captureUrl'].forEach((key) => url.searchParams.delete(key));
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+  }, [notify]);
 
   // Create Note (M5 encrypted attachments + M9 audio transcription + M10 recurrence + M3 auto-close quick capture)
   const handleCreateNote = async (params: {
@@ -1133,6 +1164,18 @@ export default function App() {
     });
   };
 
+  const handleDuplicateNote = (note: Note) => {
+    if (note.isLocked || note.isEncrypted) {
+      notify('Unlock encrypted notes before duplicating them.', 'error');
+      return;
+    }
+    pushUndoSnapshot('Duplicate note');
+    const copy = duplicateNote(note);
+    setNotes((prev) => [...prev, copy]);
+    setEditingNoteId(copy.id);
+    notify('Note duplicated.');
+  };
+
   const handleCopyNote = async (note: Note) => {
     const text = note.title.trim() ? `${note.title.trim()}\n\n${note.content}` : note.content;
     try {
@@ -1149,7 +1192,7 @@ export default function App() {
       version: 1,
       exportedAt: new Date().toISOString(),
       folders,
-      notes,
+      notes: notes.map((note) => note.isEncrypted ? { ...note, history: [] } : note),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1168,8 +1211,12 @@ export default function App() {
     try {
       const zipRes = await exportWorkspaceZipArchive({
         notes: resolvedNotes,
-        folders: folders.filter((f) => !f.deletedAt).map((f) => f.name),
+        folders: folders.map((folder) => folder.name),
+        folderRecords: folders,
+        settings,
         purgedNoteIds: purgedIds,
+        includeTrash: true,
+        readNoteHistory: loadNoteHistory,
       });
       const url = URL.createObjectURL(zipRes.blob);
       const a = document.createElement('a');
@@ -1205,7 +1252,8 @@ export default function App() {
     setImportingNotes(true);
     try {
       const result = await importNotesFromAnyApp(files, notes, format);
-      if (result.importedNotes.length === 0) {
+      const hasWorkspaceRestore = Boolean(result.workspaceRestore);
+      if (result.importedNotes.length === 0 && !hasWorkspaceRestore) {
         notify(
           result.skippedDuplicates > 0
             ? `No new notes added (${result.skippedDuplicates} duplicates skipped).`
@@ -1214,9 +1262,44 @@ export default function App() {
         return;
       }
 
-      const nextNotes = [...result.importedNotes, ...notes];
-      setNotes(nextNotes);
-      if (result.newFolders.length > 0) {
+      const nextNotes = result.importedNotes.length > 0
+        ? [...result.importedNotes, ...notes]
+        : notes;
+      if (result.importedNotes.length > 0) {
+        setNotes(nextNotes);
+      }
+
+      if (result.workspaceRestore) {
+        const restore = result.workspaceRestore;
+        if (restore.folderRecords.length > 0) {
+          setFolders((prev) => {
+            const byId = new Map(prev.map((folder) => [folder.id, folder]));
+            for (const folder of restore.folderRecords) {
+              byId.set(folder.id, folder);
+            }
+            return Array.from(byId.values());
+          });
+        } else if (result.newFolders.length > 0) {
+          setFolders((prev) => ensureFolderHierarchy(result.newFolders, prev));
+        }
+        if (Object.keys(restore.purgedNoteIds).length > 0) {
+          setPurgedIds((prev) => {
+            const merged = { ...prev };
+            for (const [id, timestamp] of Object.entries(restore.purgedNoteIds)) {
+              merged[id] = Math.max(merged[id] || 0, timestamp);
+            }
+            return merged;
+          });
+        }
+        if (Object.keys(restore.settings).length > 0) {
+          setSettings((prev) => ({
+            ...prev,
+            ...restore.settings,
+            // A portable archive must never replace this device's API access PIN.
+            proxyPin: prev.proxyPin,
+          }));
+        }
+      } else if (result.newFolders.length > 0) {
         setFolders((prev) => ensureFolderHierarchy(result.newFolders, prev));
       }
 
@@ -1224,7 +1307,9 @@ export default function App() {
         `Imported ${result.importedNotes.length} notes from ${result.formatDetected} (${result.importedAttachments} files, ${result.skippedDuplicates} duplicates skipped).`
       );
 
-      void startBackfill(nextNotes);
+      if (result.importedNotes.length > 0) {
+        void startBackfill(nextNotes);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to parse selected import files.', 'error');
     } finally {
@@ -1511,6 +1596,44 @@ export default function App() {
     if (selectedNoteIds.size === 0) return;
     setAutoCleanSelectedIds(Array.from(selectedNoteIds));
     setAutoCleanOpen(true);
+  };
+
+  const handleBatchExportPdf = () => {
+    const selected = notesRef.current.filter((note) => selectedNoteIds.has(note.id));
+    if (!selected.length) return;
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      notify('Allow pop-ups to print selected notes as PDF.', 'error');
+      return;
+    }
+    printWindow.document.open();
+    printWindow.document.write(buildStandaloneHtmlWorkspace(selected));
+    printWindow.document.close();
+    printWindow.focus();
+    window.setTimeout(() => printWindow.print(), 250);
+  };
+
+  const handleBatchExportMarkdown = async () => {
+    const selected = notesRef.current.filter((note) => selectedNoteIds.has(note.id));
+    if (!selected.length) return;
+    try {
+      const archive = await exportWorkspaceZipArchive({
+        notes: selected,
+        folders: Array.from(new Set(selected.map((note) => note.folder || 'Inbox'))),
+        purgedNoteIds: {},
+      });
+      const url = URL.createObjectURL(archive.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'dropkeep-selected-notes-' + new Date().toISOString().slice(0, 10) + '.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      notify('Exported ' + archive.exportedNotes + ' selected notes and ' + archive.exportedAttachments + ' attachments.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Selected-note export failed.', 'error');
+    }
   };
 
   const handleBatchMerge = () => {
@@ -1846,7 +1969,7 @@ export default function App() {
             </div>
             <div className="flex items-center gap-1.5">
               <a
-                href="/"
+                href={import.meta.env.BASE_URL}
                 className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 Open Full App
@@ -1913,7 +2036,7 @@ export default function App() {
           </button>
 
           <a
-            href="/"
+            href={import.meta.env.BASE_URL}
             onClick={(e) => {
               e.preventDefault();
               setFilter({ type: 'all' });
@@ -1925,24 +2048,76 @@ export default function App() {
         </div>
 
         <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-5 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchInputRef}
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search or folder:, tag:, is:locked ( / )"
-            className="w-full min-h-[40px] pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:border-blue-500 focus:outline-none transition-colors"
+            className="w-full min-h-[40px] pl-9 pr-20 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-950 focus:border-blue-500 focus:outline-none transition-colors"
           />
-          {searchQuery && (
+          <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="Clear search"
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+              onClick={() => setShowSearchFilters((open) => !open)}
+              aria-expanded={showSearchFilters}
+              aria-label="Toggle search filters"
+              className={`rounded-md px-1.5 py-1 text-[10px] font-semibold transition-colors ${showSearchFilters ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300' : 'text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800'}`}
             >
-              <X className="w-3.5 h-3.5" />
+              Filters
             </button>
+          </div>
+          {showSearchFilters && (
+            <div
+              role="group"
+              aria-label="Quick search filters"
+              className="absolute left-0 right-0 top-full z-50 mt-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 shadow-xl"
+            >
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">Filter notes</p>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { query: 'is:pinned', label: 'Pinned' },
+                  { query: 'is:locked', label: 'Locked' },
+                  { query: 'is:encrypted', label: 'Encrypted' },
+                  { query: 'is:local-only', label: 'Local-only' },
+                  { query: 'has:file', label: 'Has file' },
+                  { query: 'has:image', label: 'Has image' },
+                  { query: 'has:audio', label: 'Has audio' },
+                  { query: 'has:url', label: 'Has URL' },
+                  { query: 'type:checklist', label: 'Checklist' },
+                ].map((chip) => {
+                  const active = searchQuery.split(/\s+/).includes(chip.query);
+                  return (
+                    <button
+                      key={chip.query}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        const tokens = searchQuery.split(/\s+/).filter(Boolean);
+                        setSearchQuery(active
+                          ? tokens.filter((token) => token !== chip.query).join(' ')
+                          : [...tokens, chip.query].join(' '));
+                      }}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${active ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300' : 'border-slate-200 text-slate-600 hover:border-slate-400 dark:border-slate-700 dark:text-slate-300'}`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[10px] text-slate-400">Combine filters with text, tags, folders and date operators.</p>
+            </div>
           )}
         </div>
 
@@ -2380,6 +2555,8 @@ export default function App() {
                     : 'Notes you move here will appear in this view.'}
                 </p>
               </div>
+            ) : filter.type === 'upcoming' ? (
+              <AgendaView notes={filteredNotes} onOpenNote={(n) => setEditingNoteId(n.id)} />
             ) : (
               <div className="space-y-8">
                 {pinnedNotes.length > 0 && (
@@ -2409,7 +2586,7 @@ export default function App() {
                       highlightTerms={highlightTerms}
                       onSnoozeReminder={snoozeNoteReminder}
                       onCompleteRecurring={completeRecurringReminder}
-                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                      trashRetentionDays={settings.trashRetentionDays ?? 7}
                     />
                   </section>
                 )}
@@ -2443,7 +2620,7 @@ export default function App() {
                       highlightTerms={highlightTerms}
                       onSnoozeReminder={snoozeNoteReminder}
                       onCompleteRecurring={completeRecurringReminder}
-                      trashRetentionDays={settings.trashRetentionDays ?? 30}
+                      trashRetentionDays={settings.trashRetentionDays ?? 7}
                     />
                   </section>
                 )}
@@ -2540,6 +2717,24 @@ export default function App() {
 
             <button
               type="button"
+              onClick={handleBatchExportPdf}
+              title="Print selected notes or save them as PDF"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Export PDF
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleBatchExportMarkdown()}
+              title="Export selected notes as Markdown files"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Export .md
+            </button>
+
+            <button
+              type="button"
               onClick={handleBatchMerge}
               title="Merge selected unlocked notes into one"
               className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -2616,6 +2811,7 @@ export default function App() {
           onCompleteRecurring={completeRecurringReminder}
           onClose={() => setEditingNoteId(null)}
           onSave={(id, updates, reason) => void handleSaveNote(id, updates, reason)}
+          onDuplicateNote={handleDuplicateNote}
           onAttachFilesToNote={handleAttachFilesToNote}
           onRestoreVersion={handleRestoreVersion}
           onToggleArchive={handleToggleArchive}

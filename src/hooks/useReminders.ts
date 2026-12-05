@@ -2,6 +2,7 @@ import { useCallback, useEffect } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { Note } from '../types/note';
 import { computeNextRecurrence, formatDueAt, getSnoozeTarget } from '../lib/heuristics';
+import { isInsideReminderGeofence } from '../lib/geofence';
 
 interface UseRemindersParams {
   hydrated: boolean;
@@ -134,6 +135,65 @@ export function useReminders({
       });
     }
   }, [notesRef, notify, onOpenNote, setNotes, snoozeNoteReminder]);
+
+  const hasPendingLocationReminders = notes.some(
+    (note) => !note.deletedAt && !note.isArchived && note.reminderLocation && !note.locationRemindedAt
+  );
+
+  useEffect(() => {
+    if (!hydrated || !hasPendingLocationReminders || !navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (position) => {
+        const current = {
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+        };
+        const candidates = notesRef.current.filter(
+          (note) =>
+            !note.deletedAt &&
+            !note.isArchived &&
+            note.reminderLocation &&
+            !note.locationRemindedAt &&
+            isInsideReminderGeofence(current, note.reminderLocation)
+        );
+        if (candidates.length === 0) return;
+        const triggeredAt = Date.now();
+        const triggeredIds = new Set(candidates.map((note) => note.id));
+        setNotes((previous) =>
+          previous.map((note) =>
+            triggeredIds.has(note.id) ? { ...note, locationRemindedAt: triggeredAt, updatedAt: triggeredAt } : note
+          )
+        );
+        for (const note of candidates) {
+          const title = note.title.trim() || 'DropKeep Location Reminder';
+          const label = note.reminderLocation?.label || 'your saved location';
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            try {
+              const notification = new Notification(title, {
+                body: `You arrived near ${label}.`,
+                tag: `dropkeep-location-${note.id}`,
+              });
+              notification.onclick = () => {
+                window.focus();
+                onOpenNote(note.id);
+              };
+            } catch {
+              // Toast remains available when native notifications are blocked.
+            }
+          }
+          notify(`Location reminder: ${title} · near ${label}`, 'info', {
+            label: 'Open note',
+            onClick: () => onOpenNote(note.id),
+          });
+        }
+      },
+      () => {
+        // Permission and device errors are non-fatal; time-based reminders continue working.
+      },
+      { enableHighAccuracy: false, maximumAge: 15_000, timeout: 20_000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [hydrated, hasPendingLocationReminders, notesRef, notify, onOpenNote, setNotes]);
 
   useEffect(() => {
     if (!hydrated) return;

@@ -58,7 +58,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customGisClientId: '',
   theme: 'system',
   autoLockMinutes: 15,
-  trashRetentionDays: 30,
+  trashRetentionDays: 7,
   savedViews: [],
   readerFontScale: 'default',
   readerMeasure: 'comfortable',

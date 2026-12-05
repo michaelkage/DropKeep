@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import type { Note } from '../types/note';
+import type { AppSettings, FolderItem, Note, NoteVersion } from '../types/note';
 import { normalizeFolderPath } from './folders';
 import { getAttachmentBlob } from './storage';
 
@@ -38,6 +38,9 @@ export function buildMarkdownWithFrontmatter(note: Note): string {
     `archived: ${Boolean(note.isArchived)}`,
     `locked: ${Boolean(note.isLocked)}`,
     `encrypted: ${Boolean(note.isEncrypted)}`,
+    `localOnly: ${Boolean(note.isLocalOnly)}`,
+    ...(note.background ? [`background: ${yamlEscape(note.background)}`] : []),
+    ...(note.reminderLocation ? [`reminderLocation: ${yamlEscape(JSON.stringify(note.reminderLocation))}`] : []),
   ];
   if (typeof note.dueAt === 'number' && Number.isFinite(note.dueAt)) {
     lines.push(`dueAt: ${yamlEscape(new Date(note.dueAt).toISOString())}`);
@@ -189,31 +192,74 @@ export function buildStandaloneHtmlNote(note: Note): string {
 </html>\n`;
 }
 
+export function buildStandaloneHtmlWorkspace(notes: Note[]): string {
+  const sections = notes.filter((note) => !note.deletedAt).map((note) => {
+    const title = note.title?.trim() || 'Untitled Note';
+    const body = note.isEncrypted
+      ? '<p><em>Sacred Vault encrypted note. Decrypt inside DropKeep to read plaintext.</em></p>'
+      : renderBasicMarkdownHtml(note.content || '');
+    const tags = (note.tags || []).map((tag) => '<span class="tag">#' + escapeHtml(tag) + '</span>').join(' ');
+    return '<article><header><h1>' + escapeHtml(title) + '</h1><div class="meta">' + escapeHtml(normalizeFolderPath(note.folder || 'Inbox')) + ' · ' + escapeHtml(new Date(note.updatedAt).toLocaleString()) + ' ' + tags + '</div></header><main>' + body + '</main></article>';
+  }).join('<div class="page-break"></div>');
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DropKeep selected notes</title><style>body{font-family:Arial,sans-serif;color:#1e293b;max-width:800px;margin:32px auto;padding:0 24px;line-height:1.6}article{break-after:page;margin-bottom:48px}header{border-bottom:1px solid #ddd;margin-bottom:20px}h1{font-size:24px}.meta,.tag{font-size:12px;color:#64748b}pre{background:#0f172a;color:#fff;padding:14px;border-radius:8px;white-space:pre-wrap}code{font-family:monospace}.checklist{display:flex;gap:8px}.done{text-decoration:line-through;color:#94a3b8}.page-break{break-after:page}@media print{body{margin:0 auto}.page-break{break-after:page}}</style></head><body>' + sections + '</body></html>';
+}
+
 export async function exportWorkspaceZipArchive(params: {
   notes: Note[];
   folders: string[];
+  folderRecords?: FolderItem[];
+  settings?: Partial<AppSettings>;
   purgedNoteIds?: Record<string, number>;
+  includeTrash?: boolean;
+  readNoteHistory?: (noteId: string) => Promise<NoteVersion[]>;
   readAttachmentBytes?: (localBlobKey: string) => Promise<Uint8Array | Blob | null>;
 }): Promise<{ blob: Blob; uint8: Uint8Array; exportedNotes: number; exportedAttachments: number }> {
-  const { notes, folders, purgedNoteIds = {}, readAttachmentBytes } = params;
+  const {
+    notes,
+    folders,
+    folderRecords = [],
+    settings,
+    purgedNoteIds = {},
+    includeTrash = false,
+    readNoteHistory,
+    readAttachmentBytes,
+  } = params;
   const zip = new JSZip();
 
-  const activeNotes = notes.filter((n) => !n.deletedAt);
+  const activeNotes = notes.filter((note) => !note.deletedAt);
+  const archiveNotes = includeTrash ? notes : activeNotes;
+  const snapshotNotes: Note[] = [];
   const usedPaths = new Set<string>();
   let exportedAttachments = 0;
 
-  for (const note of activeNotes) {
-    const folderDir = sanitizeZipFolderPath(note.folder || 'Inbox');
-    const baseName = sanitizeZipSegment(note.title || note.id, note.id);
-    let candidatePath = `${folderDir}/${baseName}.md`;
-    let suffix = 2;
-    while (usedPaths.has(candidatePath.toLowerCase())) {
-      candidatePath = `${folderDir}/${baseName} (${suffix}).md`;
-      suffix += 1;
-    }
-    usedPaths.add(candidatePath.toLowerCase());
+  for (const note of archiveNotes) {
+    // Sacred Vault history is not encrypted by the current vault implementation.
+    // Never copy potentially plaintext historical versions into a portable archive.
+    const fullHistory = note.isEncrypted
+      ? []
+      : readNoteHistory
+        ? await readNoteHistory(note.id).catch(() => note.history || [])
+        : note.history || [];
+    snapshotNotes.push({
+      ...note,
+      content: note.isEncrypted ? '[Encrypted Sacred Note]' : note.content,
+      attachments: (note.attachments || []).map((attachment) => ({ ...attachment, driveFileId: undefined })),
+      history: fullHistory,
+      historyCount: Math.max(note.historyCount || 0, fullHistory.length),
+    });
 
-    zip.file(candidatePath, buildMarkdownWithFrontmatter(note));
+    if (!note.deletedAt) {
+      const folderDir = sanitizeZipFolderPath(note.folder || 'Inbox');
+      const baseName = sanitizeZipSegment(note.title || note.id, note.id);
+      let candidatePath = `${folderDir}/${baseName}.md`;
+      let suffix = 2;
+      while (usedPaths.has(candidatePath.toLowerCase())) {
+        candidatePath = `${folderDir}/${baseName} (${suffix}).md`;
+        suffix += 1;
+      }
+      usedPaths.add(candidatePath.toLowerCase());
+      zip.file(candidatePath, buildMarkdownWithFrontmatter(note));
+    }
 
     for (const att of note.attachments || []) {
       if (!att.localBlobKey) continue;
@@ -231,14 +277,26 @@ export async function exportWorkspaceZipArchive(params: {
     }
   }
 
-  // Include lossless metadata snapshot so re-importing into DropKeep restores every property cleanly
+  // The JSON snapshot is authoritative for a lossless restore; Markdown files are for portability.
+  const safeSettings = settings ? { ...settings } : undefined;
+  if (safeSettings) {
+    delete safeSettings.proxyPin;
+    delete safeSettings.lastSyncedAt;
+    delete safeSettings.lastSyncedSnapshotHash;
+    delete safeSettings.lastRemoteModifiedTime;
+  }
+
   const workspaceSnapshot = {
     app: 'DropKeep',
-    version: 2,
+    kind: 'full-backup',
+    version: 3,
     exportedAt: new Date().toISOString(),
+    includeTrash,
     folders,
-    notes: activeNotes,
+    folderRecords,
+    notes: snapshotNotes,
     purgedNoteIds,
+    settings: safeSettings,
   };
   zip.file('dropkeep-workspace.json', JSON.stringify(workspaceSnapshot, null, 2));
 
@@ -254,7 +312,7 @@ export async function exportWorkspaceZipArchive(params: {
   return {
     blob,
     uint8,
-    exportedNotes: activeNotes.length,
+    exportedNotes: snapshotNotes.length,
     exportedAttachments,
   };
 }

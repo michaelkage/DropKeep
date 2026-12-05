@@ -1926,7 +1926,7 @@ export default function App() {
             </div>
             <div className="flex items-center gap-1.5">
               <a
-                href="/"
+                href={import.meta.env.BASE_URL}
                 className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 Open Full App
@@ -1993,7 +1993,7 @@ export default function App() {
           </button>
 
           <a
-            href="/"
+            href={import.meta.env.BASE_URL}
             onClick={(e) => {
               e.preventDefault();
               setFilter({ type: 'all' });

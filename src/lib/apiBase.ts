@@ -8,7 +8,7 @@ export function apiUrl(path: string): string {
 export function isGitHubPagesWithoutApi(): boolean {
   return (
     typeof window !== 'undefined' &&
-    window.location.hostname.endsWith('.github.io') &&
+    (window.location.hostname.endsWith('.github.io') || import.meta.env.BASE_URL !== '/') &&
     !configuredApiBase
   );
 }

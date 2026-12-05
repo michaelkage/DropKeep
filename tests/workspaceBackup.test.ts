@@ -101,6 +101,7 @@ describe('portable full workspace backup', () => {
       folders: [],
       includeTrash: true,
       readNoteHistory: async () => vaultNote.history,
+      readAttachmentBytes: async () => null,
     });
     const zip = await JSZip.loadAsync(archive.blob);
     const snapshot = JSON.parse(await zip.file('dropkeep-workspace.json')!.async('string'));

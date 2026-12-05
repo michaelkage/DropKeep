@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import type { FolderItem, Note, NoteVersion } from '../types/note';
+import type { AppSettings, FolderItem, Note, NoteVersion } from '../types/note';
 import { normalizeFolderPath } from './folders';
 import { getAttachmentBlob } from './storage';
 
@@ -208,7 +208,7 @@ export async function exportWorkspaceZipArchive(params: {
   notes: Note[];
   folders: string[];
   folderRecords?: FolderItem[];
-  settings?: Record<string, unknown>;
+  settings?: Partial<AppSettings>;
   purgedNoteIds?: Record<string, number>;
   includeTrash?: boolean;
   readNoteHistory?: (noteId: string) => Promise<NoteVersion[]>;

@@ -7,6 +7,8 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
+    // GitHub Pages hosts project sites below /<repository>/ rather than the domain root.
+    base: process.env.GITHUB_PAGES === 'true' ? '/DropKeep/' : '/',
     plugins: [
       react(),
       tailwindcss(),

@@ -78,6 +78,37 @@ describe('portable full workspace backup', () => {
     expect(archive.exportedAttachments).toBe(2);
   });
 
+  it('never exports decrypted vault content or plaintext vault history', async () => {
+    const vaultNote = makeNote('vault-note', {
+      content: '[Encrypted Sacred Note]',
+      isEncrypted: true,
+      history: [{
+        id: 'legacy-plaintext-version',
+        title: 'Private title',
+        content: 'Sensitive historical plaintext',
+        timestamp: 150,
+        reason: 'manual',
+      }],
+      encryptedPayload: {
+        version: 1,
+        iv: 'aW52YWxpZA==',
+        salt: 'c2FsdA==',
+        ciphertext: 'Y2lwaGVydGV4dA==',
+      },
+    });
+    const archive = await exportWorkspaceZipArchive({
+      notes: [vaultNote],
+      folders: [],
+      includeTrash: true,
+      readNoteHistory: async () => vaultNote.history,
+    });
+    const zip = await JSZip.loadAsync(archive.blob);
+    const snapshot = JSON.parse(await zip.file('dropkeep-workspace.json')!.async('string'));
+    expect(snapshot.notes[0].content).toBe('[Encrypted Sacred Note]');
+    expect(snapshot.notes[0].history).toEqual([]);
+    expect(JSON.stringify(snapshot)).not.toContain('Sensitive historical plaintext');
+  });
+
   it('keeps selected-note exports lightweight and excludes trashed notes by default', async () => {
     const active = makeNote('active-note');
     const trashed = makeNote('trashed-note', { deletedAt: 300 });

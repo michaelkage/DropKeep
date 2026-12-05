@@ -55,6 +55,7 @@ declare const self: {
   __WB_MANIFEST: Array<PrecacheEntry | string>;
   skipWaiting(): Promise<void>;
   registration?: ServiceWorkerRegistration;
+  location: { href: string };
   clients: {
     matchAll(options?: { type?: string; includeUncontrolled?: boolean }): Promise<SwClient[]>;
     openWindow?: (url: string) => Promise<SwClient | null>;

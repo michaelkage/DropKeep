@@ -319,7 +319,7 @@ async function importNotesFromAnyAppInternal(
             }
           }
           const stringKeys: Array<keyof AppSettings> = [
-            'customGisClientId', 'lastSyncedSnapshotHash', 'lastRemoteModifiedTime', 'vaultSalt',
+            'customGisClientId', 'vaultSalt',
           ];
           for (const key of stringKeys) {
             const value = sourceSettings[key];
@@ -350,9 +350,6 @@ async function importNotesFromAnyAppInternal(
           }
           if (['comfortable', 'wide'].includes(String(sourceSettings.readerMeasure))) {
             restoredSettings.readerMeasure = sourceSettings.readerMeasure as AppSettings['readerMeasure'];
-          }
-          if (typeof sourceSettings.lastSyncedAt === 'number' && Number.isFinite(sourceSettings.lastSyncedAt)) {
-            restoredSettings.lastSyncedAt = sourceSettings.lastSyncedAt;
           }
           const verifier = sourceSettings.vaultVerifier as AppSettings['vaultVerifier'];
           if (

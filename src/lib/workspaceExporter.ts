@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import type { Note } from '../types/note';
+import type { FolderItem, Note, NoteVersion } from '../types/note';
 import { normalizeFolderPath } from './folders';
 import { getAttachmentBlob } from './storage';
 
@@ -207,17 +207,42 @@ export function buildStandaloneHtmlWorkspace(notes: Note[]): string {
 export async function exportWorkspaceZipArchive(params: {
   notes: Note[];
   folders: string[];
+  folderRecords?: FolderItem[];
+  settings?: Record<string, unknown>;
   purgedNoteIds?: Record<string, number>;
+  includeTrash?: boolean;
+  readNoteHistory?: (noteId: string) => Promise<NoteVersion[]>;
   readAttachmentBytes?: (localBlobKey: string) => Promise<Uint8Array | Blob | null>;
 }): Promise<{ blob: Blob; uint8: Uint8Array; exportedNotes: number; exportedAttachments: number }> {
-  const { notes, folders, purgedNoteIds = {}, readAttachmentBytes } = params;
+  const {
+    notes,
+    folders,
+    folderRecords = [],
+    settings,
+    purgedNoteIds = {},
+    includeTrash = false,
+    readNoteHistory,
+    readAttachmentBytes,
+  } = params;
   const zip = new JSZip();
 
-  const activeNotes = notes.filter((n) => !n.deletedAt);
+  const activeNotes = notes.filter((note) => !note.deletedAt);
+  const archiveNotes = includeTrash ? notes : activeNotes;
+  const snapshotNotes: Note[] = [];
   const usedPaths = new Set<string>();
   let exportedAttachments = 0;
 
-  for (const note of activeNotes) {
+  for (const note of archiveNotes) {
+    const fullHistory = readNoteHistory
+      ? await readNoteHistory(note.id).catch(() => note.history || [])
+      : note.history || [];
+    snapshotNotes.push({
+      ...note,
+      history: fullHistory,
+      historyCount: Math.max(note.historyCount || 0, fullHistory.length),
+    });
+
+    if (note.deletedAt) continue;
     const folderDir = sanitizeZipFolderPath(note.folder || 'Inbox');
     const baseName = sanitizeZipSegment(note.title || note.id, note.id);
     let candidatePath = `${folderDir}/${baseName}.md`;
@@ -227,7 +252,6 @@ export async function exportWorkspaceZipArchive(params: {
       suffix += 1;
     }
     usedPaths.add(candidatePath.toLowerCase());
-
     zip.file(candidatePath, buildMarkdownWithFrontmatter(note));
 
     for (const att of note.attachments || []) {
@@ -246,14 +270,21 @@ export async function exportWorkspaceZipArchive(params: {
     }
   }
 
-  // Include lossless metadata snapshot so re-importing into DropKeep restores every property cleanly
+  // The JSON snapshot is authoritative for a lossless restore; Markdown files are for portability.
+  const safeSettings = settings ? { ...settings } : undefined;
+  if (safeSettings) delete safeSettings.proxyPin;
+
   const workspaceSnapshot = {
     app: 'DropKeep',
-    version: 2,
+    kind: 'full-backup',
+    version: 3,
     exportedAt: new Date().toISOString(),
+    includeTrash,
     folders,
-    notes: activeNotes,
+    folderRecords,
+    notes: snapshotNotes,
     purgedNoteIds,
+    settings: safeSettings,
   };
   zip.file('dropkeep-workspace.json', JSON.stringify(workspaceSnapshot, null, 2));
 
@@ -269,7 +300,7 @@ export async function exportWorkspaceZipArchive(params: {
   return {
     blob,
     uint8,
-    exportedNotes: activeNotes.length,
+    exportedNotes: snapshotNotes.length,
     exportedAttachments,
   };
 }

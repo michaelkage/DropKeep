@@ -113,7 +113,7 @@ async function fetchAiJson<T>(
     }
 
     try {
-      const res = await fetch(url, { ...init, signal });
+      const res = await fetch(url, { ...init, signal, credentials: 'include' });
       if (res.ok) {
         return (await res.json()) as T;
       }
@@ -165,6 +165,7 @@ export function l2Normalize(vec: number[]): number[] {
 export async function establishPinSession(pin: string): Promise<boolean> {
   const res = await fetch(apiUrl('/api/auth/session'), {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       'X-Requested-With': 'DropKeep',
@@ -177,6 +178,7 @@ export async function establishPinSession(pin: string): Promise<boolean> {
 export async function clearPinSession(): Promise<void> {
   await fetch(apiUrl('/api/auth/session'), {
     method: 'DELETE',
+    credentials: 'include',
     headers: { 'X-Requested-With': 'DropKeep' },
   }).catch(() => undefined);
 }

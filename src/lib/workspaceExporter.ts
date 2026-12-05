@@ -233,9 +233,13 @@ export async function exportWorkspaceZipArchive(params: {
   let exportedAttachments = 0;
 
   for (const note of archiveNotes) {
-    const fullHistory = readNoteHistory
-      ? await readNoteHistory(note.id).catch(() => note.history || [])
-      : note.history || [];
+    // Sacred Vault history is not encrypted by the current vault implementation.
+    // Never copy potentially plaintext historical versions into a portable archive.
+    const fullHistory = note.isEncrypted
+      ? []
+      : readNoteHistory
+        ? await readNoteHistory(note.id).catch(() => note.history || [])
+        : note.history || [];
     snapshotNotes.push({
       ...note,
       history: fullHistory,

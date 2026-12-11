@@ -296,6 +296,7 @@ export function toCloudNotePayload(note: Note): CloudJson | null {
 
   const {
     isLocalOnly: _isLocalOnly,
+    history: _history,
     embedding: _embedding,
     embeddingTextHash: _embeddingTextHash,
     takeoutSourceHash: _takeoutSourceHash,

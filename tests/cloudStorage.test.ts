@@ -76,8 +76,7 @@ describe('cloud storage contract and configuration', () => {
   });
 
   it('removes local attachment pointers and derived embeddings from cloud payloads', () => {
-    const payload = toCloudNotePayload(
-      note({
+    const attachmentNote = note({
         embedding: [0.1, 0.2],
         embeddingTextHash: 'derived',
         attachments: [
@@ -91,8 +90,12 @@ describe('cloud storage contract and configuration', () => {
             createdAt: 150,
           },
         ],
-      })
-    ) as Record<string, unknown>;
+      });
+    expect(toCloudNotePayload(attachmentNote)).toBeNull();
+
+    const payload = toCloudNotePayload(attachmentNote, {
+      'attachment-1': 'workspace-1/attachments/attachment-1',
+    }) as Record<string, unknown>;
 
     expect(payload.embedding).toBeUndefined();
     expect(payload.history).toBeUndefined();
@@ -104,6 +107,7 @@ describe('cloud storage contract and configuration', () => {
         mimeType: 'image/png',
         size: 10,
         createdAt: 150,
+        objectKey: 'workspace-1/attachments/attachment-1',
       },
     ]);
   });

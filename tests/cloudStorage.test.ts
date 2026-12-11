@@ -95,6 +95,7 @@ describe('cloud storage contract and configuration', () => {
     ) as Record<string, unknown>;
 
     expect(payload.embedding).toBeUndefined();
+    expect(payload.history).toBeUndefined();
     expect(payload.embeddingTextHash).toBeUndefined();
     expect(payload.attachments).toEqual([
       {

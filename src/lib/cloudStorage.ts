@@ -282,16 +282,25 @@ export function validateNeonApiConfig(
 }
 
 /**
- * Strip device-only attachment references before creating a provider record.
- * This does not upload attachment bytes; callers must upload them and replace
- * the metadata with a provider object key before syncing the note.
+ * Build a provider payload only after every attachment has been uploaded.
+ * A note with missing remote object keys is withheld rather than synced with
+ * broken attachment references. Device-local and Google Drive pointers never
+ * cross this provider boundary.
  */
-export function toCloudNotePayload(note: Note): CloudJson | null {
+export function toCloudNotePayload(
+  note: Note,
+  attachmentObjectKeys: Record<string, string> = {}
+): CloudJson | null {
   if (note.isLocalOnly) return null;
 
-  const attachments = (note.attachments || []).map((attachment) => {
+  const sourceAttachments = note.attachments || [];
+  if (sourceAttachments.some((attachment) => !attachmentObjectKeys[attachment.id]?.trim())) {
+    return null;
+  }
+
+  const attachments = sourceAttachments.map((attachment) => {
     const { localBlobKey: _localBlobKey, driveFileId: _driveFileId, ...portable } = attachment;
-    return portable;
+    return { ...portable, objectKey: attachmentObjectKeys[attachment.id] };
   });
 
   const {
@@ -309,9 +318,10 @@ export function toCloudNotePayload(note: Note): CloudJson | null {
 export function createCloudNoteRecord(
   workspaceId: string,
   note: Note,
-  version: number
+  version: number,
+  attachmentObjectKeys: Record<string, string> = {}
 ): CloudRecord | null {
-  const payload = toCloudNotePayload(note);
+  const payload = toCloudNotePayload(note, attachmentObjectKeys);
   if (!payload) return null;
   return {
     id: note.id,

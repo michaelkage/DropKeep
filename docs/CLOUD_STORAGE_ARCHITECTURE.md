@@ -1,6 +1,6 @@
 # Cloud storage, accounts and collaboration architecture
 
-Status: architecture decision for the next implementation phase. This document does not claim that either provider is connected yet.
+Status: provider-neutral contract and configuration safeguards are implemented. Supabase/Neon adapters, account partitioning, remote schema, authentication UI and cloud sync are not implemented yet.
 
 ## Product decision
 
@@ -23,7 +23,11 @@ Supabase is different: a publishable/anon key is designed to be used in a browse
 
 ## Shared provider contract
 
-Both adapters should implement the same conceptual operations:
+`src/lib/cloudStorage.ts` now defines the shared TypeScript contract, normalized workspace/membership and mutation records, sync cursors, attachment operations, health checks, and provider configuration types. It intentionally has no SDK dependency so the workspace store cannot accidentally become coupled to one vendor.
+
+The same module validates Supabase project origins and browser-safe publishable keys, rejects Supabase secret/service-role keys, validates Neon API origins, and strips Local-only notes plus device-specific attachment and embedding references from cloud note payloads. This is a foundation only: it does not connect to a provider or perform remote writes.
+
+Both adapters must implement the following operations:
 
 - connect / restore session / disconnect
 - identify the current provider user
@@ -78,11 +82,12 @@ Realtime is a notification/refresh channel, not the source of truth. Clients re-
 
 ## Implementation order
 
-1. Add account/workspace identity and local storage partitioning without breaking existing single-user data. Migrate the current default workspace once and keep a rollback-safe backup.
-2. Add the provider interface and Supabase adapter, including Auth, RLS schema, attachment Storage, durable outbox and sync tests.
-3. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
-4. Add workspace membership, invites, roles, note-level realtime refresh and presence.
-5. Add conflict hardening, account switching, provider disconnect/recovery and migration between providers.
+1. [x] Define the provider-neutral contract and validate browser-safe provider configuration.
+2. Add account/workspace identity and local storage partitioning without breaking existing single-user data. Migrate the current default workspace once and keep a rollback-safe backup.
+3. Add the Supabase adapter, including Auth, RLS schema, attachment Storage, durable outbox and sync tests.
+4. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
+5. Add workspace membership, invites, roles, note-level realtime refresh and presence.
+6. Add conflict hardening, account switching, provider disconnect/recovery and migration between providers.
 
 ## GitHub Pages compatibility
 

@@ -39,6 +39,7 @@ import { formatBytes, formatRelativeTime } from '../lib/heuristics';
 import { getStorageDiagnostics } from '../lib/storage';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { PWAInstallButton } from './PWAInstallButton';
+import { BookmarkletSetup } from './BookmarkletSetup';
 
 interface SettingsModalProps {
   open: boolean;
@@ -996,7 +997,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <select
                 id="trash-retention-select"
-                value={settings.trashRetentionDays ?? 30}
+                value={settings.trashRetentionDays ?? 7}
                 onChange={(e) =>
                   onUpdateSettings({
                     trashRetentionDays: Number(e.target.value) as 0 | 7 | 30 | 90,
@@ -1120,6 +1121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
+            <BookmarkletSetup onNotify={onNotify} />
             <div className="pt-1 flex flex-wrap items-center gap-2.5">
               <button
                 type="button"

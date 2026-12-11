@@ -208,7 +208,7 @@ export function validateSupabaseProjectConfig(
     parsed.password ||
     parsed.search ||
     parsed.hash ||
-    parsed.pathname !== ''
+    parsed.pathname !== '/'
   ) {
     return {
       valid: false,
@@ -270,7 +270,7 @@ export function validateNeonApiConfig(
     parsed.password ||
     parsed.search ||
     parsed.hash ||
-    parsed.pathname !== ''
+    parsed.pathname !== '/'
   ) {
     return {
       valid: false,

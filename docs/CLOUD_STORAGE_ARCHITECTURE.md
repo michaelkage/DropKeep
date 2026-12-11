@@ -25,7 +25,7 @@ Supabase is different: a publishable/anon key is designed to be used in a browse
 
 `src/lib/cloudStorage.ts` now defines the shared TypeScript contract, normalized workspace/membership and mutation records, sync cursors, attachment operations, health checks, and provider configuration types. It intentionally has no SDK dependency so the workspace store cannot accidentally become coupled to one vendor.
 
-The same module validates Supabase project origins and browser-safe publishable keys, rejects Supabase secret/service-role keys, validates Neon API origins, and strips Local-only notes plus device-specific attachment and embedding references from cloud note payloads. This is a foundation only: it does not connect to a provider or perform remote writes.
+The same module validates Supabase project origins and browser-safe publishable keys, rejects Supabase secret/service-role keys, validates Neon API origins, and strips Local-only notes plus device-specific attachment and embedding references from cloud note payloads. A note with attachments is withheld until the adapter supplies a remote object key for every attachment, preventing a metadata-only sync that would create broken downloads. Immutable history is serialized as separate records. This is a foundation only: it does not connect to a provider or perform remote writes.
 
 Both adapters must implement the following operations:
 

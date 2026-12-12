@@ -391,6 +391,32 @@ begin
     if operation_value = 'upsert' and (not (item ? 'payload') or item->'payload' = 'null'::jsonb) then
       raise exception 'upsert mutation requires a JSON payload' using errcode = '22023';
     end if;
+    if operation_value = 'upsert' and jsonb_typeof(item->'payload') <> 'object' then
+      raise exception 'upsert payload must be a JSON object' using errcode = '22023';
+    end if;
+    if operation_value = 'upsert' and entity_kind_value = 'note' then
+      if item->'payload'->'isLocalOnly' = 'true'::jsonb then
+        raise exception 'Local-only notes cannot be written to cloud storage' using errcode = '42501';
+      end if;
+      if item->'payload' ? 'attachments' and jsonb_typeof(item->'payload'->'attachments') <> 'array' then
+        raise exception 'note attachments must be a JSON array' using errcode = '22023';
+      end if;
+      if jsonb_typeof(item->'payload'->'attachments') = 'array' and exists (
+        select 1
+        from jsonb_array_elements(item->'payload'->'attachments') attachment
+        where attachment ? 'localBlobKey'
+          or attachment ? 'driveFileId'
+          or nullif(attachment->>'objectKey', '') is null
+          or not exists (
+            select 1
+            from public.dropkeep_attachments a
+            where a.workspace_id = target_workspace_id
+              and a.object_key = attachment->>'objectKey'
+          )
+      ) then
+        raise exception 'note attachments must reference uploaded objects in this workspace' using errcode = '22023';
+      end if;
+    end if;
 
     inserted_rows := 0;
     insert into public.dropkeep_mutations (

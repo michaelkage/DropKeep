@@ -15,7 +15,8 @@ import type {
 import { validateAndSanitizeNote, validateFolderItem } from './schemaMigration';
 
 export const LOCAL_STORAGE_PROFILE_ID = 'local';
-const ACTIVE_STORAGE_PROFILE_KEY = 'dropkeep-active-storage-profile-v1';
+export const ACTIVE_STORAGE_PROFILE_STORAGE_KEY = 'dropkeep-active-storage-profile-v1';
+const ACTIVE_STORAGE_PROFILE_KEY = ACTIVE_STORAGE_PROFILE_STORAGE_KEY;
 const STORAGE_PROFILE_PREFIX = 'dk:profile:';
 
 function readInitialStorageProfile(): string {

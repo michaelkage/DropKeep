@@ -130,6 +130,7 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
   private readonly socketFactory: (url: string) => WebSocket;
   private session: StoredSession | null = null;
   private profileId: string | null = null;
+  private refreshInFlight: Promise<StoredSession> | null = null;
 
   constructor(options: SupabaseAdapterOptions = {}) {
     this.fetcher = options.fetch || fetch.bind(globalThis);
@@ -555,24 +556,38 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
   private async ensureFreshSession(signal?: AbortSignal): Promise<StoredSession> {
     if (!this.session || !this.profileId) throw new Error('Connect a Supabase account first.');
     if (this.session.expiresAt > this.now() + REFRESH_SKEW_MS) return this.session;
-    const previousSubject = this.session.identity.subject;
-    const response = await this.authRequest<SupabaseAuthResponse>(
-      this.session.config,
-      '/auth/v1/token?grant_type=refresh_token',
-      {
-        method: 'POST',
-        body: JSON.stringify({ refresh_token: this.session.refreshToken }),
-        signal,
+    if (this.refreshInFlight) return this.refreshInFlight;
+
+    const currentSession = this.session;
+    const currentProfileId = this.profileId;
+    const refresh = (async () => {
+      const response = await this.authRequest<SupabaseAuthResponse>(
+        currentSession.config,
+        '/auth/v1/token?grant_type=refresh_token',
+        {
+          method: 'POST',
+          body: JSON.stringify({ refresh_token: currentSession.refreshToken }),
+          signal,
+        }
+      );
+      const refreshedSession = this.toStoredSession(currentSession.config, response);
+      if (refreshedSession.identity.subject !== currentSession.identity.subject) {
+        throw new Error('Supabase refresh returned a different user identity; refusing to switch account profiles.');
       }
-    );
-    const refreshedSession = this.toStoredSession(this.session.config, response);
-    if (refreshedSession.identity.subject !== previousSubject) {
-      throw new Error('Supabase refresh returned a different user identity; refusing to switch account profiles.');
+      if (this.profileId !== currentProfileId || this.session !== currentSession) {
+        throw new DOMException('Supabase session changed while refreshing.', 'AbortError');
+      }
+      this.session = refreshedSession;
+      await this.sessions.save(currentProfileId, refreshedSession);
+      return refreshedSession;
+    })();
+
+    this.refreshInFlight = refresh;
+    try {
+      return await refresh;
+    } finally {
+      if (this.refreshInFlight === refresh) this.refreshInFlight = null;
     }
-    this.session = refreshedSession;
-    this.profileId = createStorageProfileId('supabase', this.session.identity.subject);
-    await this.sessions.save(this.profileId, this.session);
-    return this.session;
   }
 
   private async requireSession(signal?: AbortSignal): Promise<StoredSession> {

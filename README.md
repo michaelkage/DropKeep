@@ -43,4 +43,4 @@ See [Workspace backup and restore](docs/WORKSPACE_BACKUP.md).
 - Configure the API's exact allowed frontend origin with `DROPKEEP_CORS_ORIGINS`.
 - Browser geofence monitoring is subject to browser background throttling and is not an OS-level always-on geofence.
 
-See [GitHub Pages deployment](docs/GITHUB_PAGES.md) and the [cloud storage and collaboration architecture](docs/CLOUD_STORAGE_ARCHITECTURE.md). The provider-neutral cloud contract and browser-key validation are in place, but Supabase/Neon connections and remote sync are not available yet.
+See [GitHub Pages deployment](docs/GITHUB_PAGES.md) and the [cloud storage and collaboration architecture](docs/CLOUD_STORAGE_ARCHITECTURE.md). The provider-neutral cloud contract, account-isolated IndexedDB namespaces and Supabase RLS schema bootstrap are in place. Supabase/Neon authentication, live adapters and remote sync are not available yet. See [Supabase BYO-project setup](docs/SUPABASE_SETUP.md).

@@ -449,6 +449,7 @@ revoke all on function private.dropkeep_can_edit_workspace(uuid) from public, an
 revoke all on function private.dropkeep_is_workspace_owner(uuid) from public, anon;
 revoke all on function private.dropkeep_storage_can_read(text) from public, anon;
 revoke all on function private.dropkeep_storage_can_write(text) from public, anon;
+revoke all on function private.dropkeep_add_workspace_owner() from public, anon;
 revoke all on function private.dropkeep_prevent_record_identity_change() from public, anon;
 revoke all on function private.dropkeep_prevent_workspace_identity_change() from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;

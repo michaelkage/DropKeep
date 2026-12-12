@@ -75,14 +75,14 @@ stable
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
   select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id = target_workspace_id
       and m.user_id = auth.uid()
   );
-$$;
+$dropkeep$;
 
 create or replace function private.dropkeep_can_edit_workspace(target_workspace_id uuid)
 returns boolean
@@ -91,7 +91,7 @@ stable
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
   select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
@@ -99,7 +99,7 @@ as $$
       and m.user_id = auth.uid()
       and m.role in ('owner', 'editor')
   );
-$$;
+$dropkeep$;
 
 create or replace function private.dropkeep_is_workspace_owner(target_workspace_id uuid)
 returns boolean
@@ -108,7 +108,7 @@ stable
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
   select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
@@ -116,7 +116,7 @@ as $$
       and m.user_id = auth.uid()
       and m.role = 'owner'
   );
-$$;
+$dropkeep$;
 
 create or replace function private.dropkeep_add_workspace_owner()
 returns trigger
@@ -124,7 +124,7 @@ language plpgsql
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
 begin
   if auth.uid() is null or auth.uid() <> new.owner_id then
     raise exception 'workspace owner must match the authenticated user' using errcode = '42501';
@@ -134,19 +134,37 @@ begin
   on conflict (workspace_id, user_id) do nothing;
   return new;
 end;
-$$;
+$dropkeep$;
 
 drop trigger if exists dropkeep_workspace_owner_membership on public.dropkeep_workspaces;
 create trigger dropkeep_workspace_owner_membership
 after insert on public.dropkeep_workspaces
 for each row execute function private.dropkeep_add_workspace_owner();
 
+create or replace function private.dropkeep_prevent_workspace_identity_change()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $dropkeep$
+begin
+  if new.id <> old.id or new.owner_id <> old.owner_id then
+    raise exception 'workspace identity and owner are immutable' using errcode = '22023';
+  end if;
+  return new;
+end;
+$dropkeep$;
+
+drop trigger if exists dropkeep_workspace_identity_immutable on public.dropkeep_workspaces;
+create trigger dropkeep_workspace_identity_immutable
+before update on public.dropkeep_workspaces
+for each row execute function private.dropkeep_prevent_workspace_identity_change();
+
 -- Record identity is immutable; a row cannot be moved between workspaces by UPDATE.
 create or replace function private.dropkeep_prevent_record_identity_change()
 returns trigger
 language plpgsql
 set search_path = public, pg_temp
-as $
+as $dropkeep$
 begin
   if new.workspace_id <> old.workspace_id
     or new.record_kind <> old.record_kind
@@ -156,7 +174,7 @@ begin
   end if;
   return new;
 end;
-$;
+$dropkeep$;
 
 drop trigger if exists dropkeep_record_identity_immutable on public.dropkeep_records;
 create trigger dropkeep_record_identity_immutable
@@ -171,14 +189,14 @@ stable
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
   select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id::text = split_part(object_name, '/', 1)
       and m.user_id = auth.uid()
   );
-$$;
+$dropkeep$;
 
 create or replace function private.dropkeep_storage_can_write(object_name text)
 returns boolean
@@ -187,7 +205,7 @@ stable
 security definer
 set search_path = public, pg_temp
 set row_security = off
-as $$
+as $dropkeep$
   select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
@@ -195,7 +213,7 @@ as $$
       and m.user_id = auth.uid()
       and m.role in ('owner', 'editor')
   );
-$$;
+$dropkeep$;
 
 alter table public.dropkeep_workspaces enable row level security;
 alter table public.dropkeep_workspace_members enable row level security;
@@ -272,7 +290,7 @@ returns jsonb
 language plpgsql
 security invoker
 set search_path = public, pg_temp
-as $$
+as $dropkeep$
 declare
   item jsonb;
   item_workspace_id uuid;
@@ -411,7 +429,7 @@ begin
     'serverTime', floor(extract(epoch from clock_timestamp()) * 1000)::bigint
   );
 end;
-$$;
+$dropkeep$;
 
 -- Explicit grants are required for the PostgREST Data API. No anonymous access.
 revoke all on public.dropkeep_workspaces from anon, public;
@@ -432,6 +450,7 @@ revoke all on function private.dropkeep_is_workspace_owner(uuid) from public, an
 revoke all on function private.dropkeep_storage_can_read(text) from public, anon;
 revoke all on function private.dropkeep_storage_can_write(text) from public, anon;
 revoke all on function private.dropkeep_prevent_record_identity_change() from public, anon;
+revoke all on function private.dropkeep_prevent_workspace_identity_change() from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;
 grant execute on function private.dropkeep_is_workspace_member(uuid) to authenticated;
 grant execute on function private.dropkeep_can_edit_workspace(uuid) to authenticated;
@@ -497,4 +516,4 @@ begin
     alter publication supabase_realtime add table public.dropkeep_records;
   end if;
 end;
-$$;
+$dropkeep$;

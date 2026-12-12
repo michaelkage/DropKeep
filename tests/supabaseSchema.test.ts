@@ -44,6 +44,10 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain(
       'grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;'
     );
+    expect(schema).toContain('create or replace function private.dropkeep_apply_mutations_internal(');
+    expect(schema).toContain('grant select on public.dropkeep_records to authenticated;');
+    expect(schema).not.toContain('grant select, insert, update on public.dropkeep_records to authenticated;');
+    expect(schema).not.toContain('grant insert on public.dropkeep_mutations to authenticated;');
     expect(schema).toContain('create or replace function public.dropkeep_pull_changes(');
     expect(schema).toContain(
       'grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;'
@@ -68,6 +72,7 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain('for delete to authenticated');
     expect(schema).toContain('dropkeep_attachments_update');
     expect(schema).toContain('dropkeep_prevent_attachment_identity_change');
+    expect(schema).toContain('private.dropkeep_uploaded_attachment_exists(workspace_id, object_key)');
   });
 
   it('prevents clients from moving records between workspaces', () => {

@@ -181,6 +181,27 @@ create trigger dropkeep_record_identity_immutable
 before update on public.dropkeep_records
 for each row execute function private.dropkeep_prevent_record_identity_change();
 
+create or replace function private.dropkeep_prevent_attachment_identity_change()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $dropkeep$
+begin
+  if new.workspace_id <> old.workspace_id
+    or new.attachment_id <> old.attachment_id
+    or new.object_key <> old.object_key
+  then
+    raise exception 'attachment identity is immutable' using errcode = '22023';
+  end if;
+  return new;
+end;
+$dropkeep$;
+
+drop trigger if exists dropkeep_attachment_identity_immutable on public.dropkeep_attachments;
+create trigger dropkeep_attachment_identity_immutable
+before update on public.dropkeep_attachments
+for each row execute function private.dropkeep_prevent_attachment_identity_change();
+
 -- A storage object path is <workspace UUID>/<attachment ID>.
 create or replace function private.dropkeep_storage_can_read(object_name text)
 returns boolean
@@ -274,6 +295,12 @@ create policy dropkeep_attachments_select
 drop policy if exists dropkeep_attachments_insert on public.dropkeep_attachments;
 create policy dropkeep_attachments_insert
   on public.dropkeep_attachments for insert to authenticated
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
+
+drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments;
+create policy dropkeep_attachments_update
+  on public.dropkeep_attachments for update to authenticated
+  using (private.dropkeep_can_edit_workspace(workspace_id))
   with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_attachments_delete on public.dropkeep_attachments;
@@ -431,6 +458,49 @@ begin
 end;
 $dropkeep$;
 
+-- Stable cursor pagination for workspace sync. The composite record key avoids
+-- skipping rows when timestamps are equal and note/folder IDs overlap.
+create or replace function public.dropkeep_pull_changes(
+  target_workspace_id uuid,
+  cursor_updated_at timestamptz default null,
+  cursor_record_key text default null,
+  page_size integer default 250
+)
+returns table (
+  record_kind text,
+  record_id text,
+  payload jsonb,
+  version bigint,
+  updated_at timestamptz,
+  deleted_at timestamptz
+)
+language sql
+stable
+security invoker
+set search_path = public, pg_temp
+as $dropkeep$
+  select
+    r.record_kind,
+    r.record_id,
+    r.payload,
+    r.version,
+    r.updated_at,
+    r.deleted_at
+  from public.dropkeep_records r
+  where r.workspace_id = target_workspace_id
+    and private.dropkeep_is_workspace_member(target_workspace_id)
+    and (
+      cursor_updated_at is null
+      or r.updated_at > cursor_updated_at
+      or (
+        r.updated_at = cursor_updated_at
+        and (r.record_kind || ':' || r.record_id) > coalesce(cursor_record_key, '')
+      )
+    )
+  order by r.updated_at, r.record_kind, r.record_id
+  limit least(greatest(coalesce(page_size, 250), 1), 501);
+$dropkeep$;
+
 -- Explicit grants are required for the PostgREST Data API. No anonymous access.
 revoke all on public.dropkeep_workspaces from anon, public;
 revoke all on public.dropkeep_workspace_members from anon, public;
@@ -442,7 +512,7 @@ grant select, insert, update on public.dropkeep_workspaces to authenticated;
 grant select on public.dropkeep_workspace_members to authenticated;
 grant select, insert, update on public.dropkeep_records to authenticated;
 grant insert on public.dropkeep_mutations to authenticated;
-grant select, insert, delete on public.dropkeep_attachments to authenticated;
+grant select, insert, update, delete on public.dropkeep_attachments to authenticated;
 
 revoke all on function private.dropkeep_is_workspace_member(uuid) from public, anon;
 revoke all on function private.dropkeep_can_edit_workspace(uuid) from public, anon;
@@ -452,13 +522,16 @@ revoke all on function private.dropkeep_storage_can_write(text) from public, ano
 revoke all on function private.dropkeep_add_workspace_owner() from public, anon;
 revoke all on function private.dropkeep_prevent_record_identity_change() from public, anon;
 revoke all on function private.dropkeep_prevent_workspace_identity_change() from public, anon;
+revoke all on function private.dropkeep_prevent_attachment_identity_change() from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;
+revoke all on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) from public, anon;
 grant execute on function private.dropkeep_is_workspace_member(uuid) to authenticated;
 grant execute on function private.dropkeep_can_edit_workspace(uuid) to authenticated;
 grant execute on function private.dropkeep_is_workspace_owner(uuid) to authenticated;
 grant execute on function private.dropkeep_storage_can_read(text) to authenticated;
 grant execute on function private.dropkeep_storage_can_write(text) to authenticated;
 grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;
+grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;
 
 -- Private object storage; every object key starts with its workspace UUID.
 insert into storage.buckets (id, name, public)

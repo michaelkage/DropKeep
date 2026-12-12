@@ -1,6 +1,6 @@
 # Cloud storage, accounts and collaboration architecture
 
-Status: provider-neutral contract, configuration safeguards and local account namespaces are implemented. A Supabase RLS schema bootstrap is included but has not been applied to a project. Provider adapters, authentication UI and remote sync are not implemented yet.
+Status: provider-neutral contract, configuration safeguards, local account namespaces and a provider-neutral sync engine are implemented. A Supabase RLS schema bootstrap is included but has not been applied to a project. Provider adapters, authentication UI and live remote synchronization are not implemented yet.
 
 ## Product decision
 
@@ -24,6 +24,10 @@ Supabase is different: a publishable/anon key is designed to be used in a browse
 ## Shared provider contract
 
 `src/lib/cloudStorage.ts` now defines the shared TypeScript contract, normalized workspace/membership and mutation records, sync cursors, attachment operations, health checks, and provider configuration types. It intentionally has no SDK dependency so the workspace store cannot accidentally become coupled to one vendor.
+
+`src/lib/cloudSyncEngine.ts` implements the provider-neutral sync cycle and IndexedDB-backed outbox. Mutations retain stable UUID operation IDs across retries; acknowledged writes are removed, transient failures receive bounded exponential backoff, and permanent rejections remain blocked until explicitly retried. Pull pagination validates workspace identity, record ordering and cursor continuity. A cursor is committed only after the page has been applied locally, so a failed local apply causes a safe replay rather than skipped remote records. Sync state is scoped to the active account profile, and an account switch aborts an in-flight cycle instead of redirecting its writes into another profile.
+
+This engine is a tested foundation, not an enabled product feature yet. No provider adapter or workspace UI calls it, and no remote data is synchronized until those pieces are implemented.
 
 The same module validates Supabase project origins and browser-safe publishable keys, rejects Supabase secret/service-role keys, validates Neon API origins, and strips Local-only notes plus device-specific attachment and embedding references from cloud note payloads. A note with attachments is withheld until the adapter supplies a remote object key for every attachment, preventing a metadata-only sync that would create broken downloads. Immutable history is serialized as separate records. This is a foundation only: it does not connect to a provider or perform remote writes.
 

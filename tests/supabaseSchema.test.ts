@@ -44,6 +44,10 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain(
       'grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;'
     );
+    expect(schema).toContain('create or replace function public.dropkeep_pull_changes(');
+    expect(schema).toContain(
+      'grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;'
+    );
     expect(schema).toContain('primary key (workspace_id, operation_id)');
     expect(schema).toContain('on conflict (workspace_id, operation_id) do nothing');
   });
@@ -56,6 +60,8 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain('for insert to authenticated');
     expect(schema).toContain('for update to authenticated');
     expect(schema).toContain('for delete to authenticated');
+    expect(schema).toContain('dropkeep_attachments_update');
+    expect(schema).toContain('dropkeep_prevent_attachment_identity_change');
   });
 
   it('prevents clients from moving records between workspaces', () => {

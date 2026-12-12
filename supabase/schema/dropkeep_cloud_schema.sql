@@ -255,6 +255,28 @@ as $dropkeep$
   );
 $dropkeep$;
 
+create or replace function private.dropkeep_uploaded_attachment_exists(
+  target_workspace_id uuid,
+  target_object_key text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+set row_security = off
+as $dropkeep$
+  select auth.uid() is not null
+    and private.dropkeep_can_edit_workspace(target_workspace_id)
+    and exists (
+      select 1
+      from storage.objects o
+      where o.bucket_id = 'dropkeep-attachments'
+        and o.name = target_object_key
+        and split_part(o.name, '/', 1) = target_workspace_id::text
+    );
+$dropkeep$;
+
 alter table public.dropkeep_workspaces enable row level security;
 alter table public.dropkeep_workspace_members enable row level security;
 alter table public.dropkeep_records enable row level security;
@@ -314,15 +336,7 @@ create policy dropkeep_attachments_select
 drop policy if exists dropkeep_attachments_insert on public.dropkeep_attachments;
 create policy dropkeep_attachments_insert
   on public.dropkeep_attachments for insert to authenticated
-  with check (
-    private.dropkeep_can_edit_workspace(workspace_id)
-    and exists (
-      select 1
-      from storage.objects o
-      where o.bucket_id = 'dropkeep-attachments'
-        and o.name = object_key
-    )
-  );
+  with check (private.dropkeep_uploaded_attachment_exists(workspace_id, object_key));
 
 drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments;
 create policy dropkeep_attachments_update
@@ -372,6 +386,9 @@ begin
   end if;
   if jsonb_array_length(mutations) > 100 then
     raise exception 'mutation batch exceeds 100 items' using errcode = '22023';
+  end if;
+  if auth.uid() is null then
+    raise exception 'authentication required' using errcode = '42501';
   end if;
   if not private.dropkeep_can_edit_workspace(target_workspace_id) then
     raise exception 'workspace write access denied' using errcode = '42501';
@@ -602,6 +619,7 @@ revoke all on function private.dropkeep_can_edit_workspace(uuid) from public, an
 revoke all on function private.dropkeep_is_workspace_owner(uuid) from public, anon;
 revoke all on function private.dropkeep_storage_can_read(text) from public, anon;
 revoke all on function private.dropkeep_storage_can_write(text) from public, anon;
+revoke all on function private.dropkeep_uploaded_attachment_exists(uuid, text) from public, anon;
 revoke all on function private.dropkeep_add_workspace_owner() from public, anon;
 revoke all on function private.dropkeep_prevent_record_identity_change() from public, anon;
 revoke all on function private.dropkeep_prevent_workspace_identity_change() from public, anon;
@@ -615,6 +633,7 @@ grant execute on function private.dropkeep_can_edit_workspace(uuid) to authentic
 grant execute on function private.dropkeep_is_workspace_owner(uuid) to authenticated;
 grant execute on function private.dropkeep_storage_can_read(text) to authenticated;
 grant execute on function private.dropkeep_storage_can_write(text) to authenticated;
+grant execute on function private.dropkeep_uploaded_attachment_exists(uuid, text) to authenticated;
 grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;
 grant execute on function private.dropkeep_apply_mutations_internal(uuid, jsonb) to authenticated;
 grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;

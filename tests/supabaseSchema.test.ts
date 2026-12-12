@@ -53,6 +53,9 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain('get diagnostics inserted_rows = row_count;');
     expect(schema).toContain("(r.record_kind, r.record_id) > (");
     expect(schema).toContain("date_trunc('milliseconds', clock_timestamp())");
+    expect(schema).toContain('Local-only notes cannot be written to cloud storage');
+    expect(schema).toContain('note attachments must reference uploaded objects in this workspace');
+    expect(schema).toContain("or attachment ? 'driveFileId'");
   });
 
   it('scopes private attachment objects and supports upsert policies', () => {

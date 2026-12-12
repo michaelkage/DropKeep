@@ -299,7 +299,7 @@ declare
   entity_kind_value text;
   entity_id_value text;
   operation_value text;
-  inserted_operation_id uuid;
+  inserted_rows integer;
   accepted_ids jsonb := '[]'::jsonb;
   mutation_time timestamptz;
   record_deleted_at timestamptz;
@@ -346,7 +346,7 @@ begin
       raise exception 'upsert mutation requires a JSON payload' using errcode = '22023';
     end if;
 
-    inserted_operation_id := null;
+    inserted_rows := 0;
     insert into public.dropkeep_mutations (
       workspace_id, operation_id, device_id, entity_kind, entity_id, operation
     )
@@ -354,10 +354,10 @@ begin
       target_workspace_id, operation_id_value, device_id_value,
       entity_kind_value, entity_id_value, operation_value
     )
-    on conflict (workspace_id, operation_id) do nothing
-    returning operation_id into inserted_operation_id;
+    on conflict (workspace_id, operation_id) do nothing;
 
-    if inserted_operation_id is null then
+    get diagnostics inserted_rows = row_count;
+    if inserted_rows = 0 then
       accepted_ids := accepted_ids || jsonb_build_array(operation_id_value::text);
       continue;
     end if;

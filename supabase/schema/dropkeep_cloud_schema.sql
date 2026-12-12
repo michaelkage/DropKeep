@@ -314,13 +314,29 @@ create policy dropkeep_attachments_select
 drop policy if exists dropkeep_attachments_insert on public.dropkeep_attachments;
 create policy dropkeep_attachments_insert
   on public.dropkeep_attachments for insert to authenticated
-  with check (private.dropkeep_can_edit_workspace(workspace_id));
+  with check (
+    private.dropkeep_can_edit_workspace(workspace_id)
+    and exists (
+      select 1
+      from storage.objects o
+      where o.bucket_id = 'dropkeep-attachments'
+        and o.name = object_key
+    )
+  );
 
 drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments;
 create policy dropkeep_attachments_update
   on public.dropkeep_attachments for update to authenticated
   using (private.dropkeep_can_edit_workspace(workspace_id))
-  with check (private.dropkeep_can_edit_workspace(workspace_id));
+  with check (
+    private.dropkeep_can_edit_workspace(workspace_id)
+    and exists (
+      select 1
+      from storage.objects o
+      where o.bucket_id = 'dropkeep-attachments'
+        and o.name = object_key
+    )
+  );
 
 drop policy if exists dropkeep_attachments_delete on public.dropkeep_attachments;
 create policy dropkeep_attachments_delete
@@ -328,14 +344,15 @@ create policy dropkeep_attachments_delete
   using (private.dropkeep_can_edit_workspace(workspace_id));
 
 -- Apply each outbox batch in one transaction. The operation ID makes retries safe.
-create or replace function public.dropkeep_apply_mutations(
+create or replace function private.dropkeep_apply_mutations_internal(
   target_workspace_id uuid,
   mutations jsonb
 )
 returns jsonb
 language plpgsql
-security invoker
+security definer
 set search_path = public, pg_temp
+set row_security = off
 as $dropkeep$
 declare
   item jsonb;
@@ -503,6 +520,18 @@ begin
 end;
 $dropkeep$;
 
+create or replace function public.dropkeep_apply_mutations(
+  target_workspace_id uuid,
+  mutations jsonb
+)
+returns jsonb
+language sql
+security invoker
+set search_path = public, pg_temp
+as $dropkeep$
+  select private.dropkeep_apply_mutations_internal(target_workspace_id, mutations);
+$dropkeep$;
+
 -- Stable cursor pagination for workspace sync. The composite record key avoids
 -- skipping rows when timestamps are equal and note/folder IDs overlap.
 create or replace function public.dropkeep_pull_changes(
@@ -565,8 +594,7 @@ revoke all on public.dropkeep_attachments from authenticated;
 
 grant select, insert, update on public.dropkeep_workspaces to authenticated;
 grant select on public.dropkeep_workspace_members to authenticated;
-grant select, insert, update on public.dropkeep_records to authenticated;
-grant insert on public.dropkeep_mutations to authenticated;
+grant select on public.dropkeep_records to authenticated;
 grant select, insert, update, delete on public.dropkeep_attachments to authenticated;
 
 revoke all on function private.dropkeep_is_workspace_member(uuid) from public, anon;
@@ -580,6 +608,7 @@ revoke all on function private.dropkeep_prevent_workspace_identity_change() from
 revoke all on function private.dropkeep_prevent_attachment_identity_change() from public, anon;
 revoke all on function private.dropkeep_normalize_record_timestamps() from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;
+revoke all on function private.dropkeep_apply_mutations_internal(uuid, jsonb) from public, anon;
 revoke all on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) from public, anon;
 grant execute on function private.dropkeep_is_workspace_member(uuid) to authenticated;
 grant execute on function private.dropkeep_can_edit_workspace(uuid) to authenticated;
@@ -587,6 +616,7 @@ grant execute on function private.dropkeep_is_workspace_owner(uuid) to authentic
 grant execute on function private.dropkeep_storage_can_read(text) to authenticated;
 grant execute on function private.dropkeep_storage_can_write(text) to authenticated;
 grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;
+grant execute on function private.dropkeep_apply_mutations_internal(uuid, jsonb) to authenticated;
 grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;
 
 -- Private object storage; every object key starts with its workspace UUID.

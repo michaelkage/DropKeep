@@ -15,7 +15,7 @@ This is the first database bootstrap for DropKeep's optional Supabase provider. 
 
 All exposed tables have RLS enabled. Project-wide default table grants are cleared for these tables before applying the explicit least-privilege grants. Workspace membership is checked in policy helpers. The mutation RPC also rejects Local-only notes and refuses note attachment references unless the corresponding object metadata exists in the same workspace. Viewers can read; owners and editors can write. The schema deliberately does not grant direct membership mutation or workspace deletion yet.
 
-Privileged RLS lookup helpers live in the non-exposed private schema, have a pinned search path, check auth.uid(), and are not callable through the public Data API. The public mutation RPC is SECURITY INVOKER and remains subject to table grants and RLS.
+Privileged authorization helpers live in the non-exposed private schema, have pinned search paths, check auth.uid(), and are not callable through the public Data API. The public mutation RPC is SECURITY INVOKER; it delegates writes to a private SECURITY DEFINER routine that verifies the authenticated user and editor membership. Direct record and mutation-log writes are not granted to browser clients. Attachment metadata writes are allowed only after the matching object exists in the private bucket.
 
 ## Apply it to your own Supabase project
 

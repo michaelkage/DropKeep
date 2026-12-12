@@ -36,7 +36,7 @@ function isValidStorageProfileId(profileId: string): boolean {
   return typeof profileId === 'string' &&
     profileId.length > 0 &&
     profileId.length <= 256 &&
-    !/[\\u0000-\\u001f\\u007f]/.test(profileId);
+    !/[\u0000-\u001f\u007f]/.test(profileId);
 }
 
 let activeStorageProfileId = readInitialStorageProfile();
@@ -102,11 +102,11 @@ async function storageGet<T>(key: string): Promise<T | undefined> {
 }
 
 async function storageSet<T>(key: string, value: T): Promise<void> {
-  await storageSet(scopedStorageKey(key), value);
+  await set(scopedStorageKey(key), value);
 }
 
 async function storageDel(key: string): Promise<void> {
-  await storageDel(scopedStorageKey(key));
+  await del(scopedStorageKey(key));
 }
 
 // Legacy v1 keys (migrated automatically to partitioned v2 stores)

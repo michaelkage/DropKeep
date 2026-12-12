@@ -342,15 +342,7 @@ drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments
 create policy dropkeep_attachments_update
   on public.dropkeep_attachments for update to authenticated
   using (private.dropkeep_can_edit_workspace(workspace_id))
-  with check (
-    private.dropkeep_can_edit_workspace(workspace_id)
-    and exists (
-      select 1
-      from storage.objects o
-      where o.bucket_id = 'dropkeep-attachments'
-        and o.name = object_key
-    )
-  );
+  with check (private.dropkeep_uploaded_attachment_exists(workspace_id, object_key));
 
 drop policy if exists dropkeep_attachments_delete on public.dropkeep_attachments;
 create policy dropkeep_attachments_delete

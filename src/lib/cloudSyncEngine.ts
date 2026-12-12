@@ -9,6 +9,7 @@ import { getActiveStorageProfile, getStorageKeyForProfile } from './storage';
 
 const STORAGE_KEY_PREFIX = 'dk:cloud-sync-state-v1:';
 const MAX_MUTATIONS_PER_BATCH = 100;
+const MAX_OUTBOX_ENTRIES = 10_000;
 const MAX_BATCHES_PER_CYCLE = 10;
 const MAX_PULL_PAGES_PER_CYCLE = 20;
 const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
@@ -211,6 +212,9 @@ export async function enqueueCloudMutation(
       }
       return;
     }
+    if (state.outbox.length >= MAX_OUTBOX_ENTRIES) {
+      throw new Error('Cloud sync outbox is full; sync or resolve pending operations before adding more.');
+    }
     state.outbox.push({
       mutation,
       attempts: 0,
@@ -257,6 +261,10 @@ function compareCursors(a: CloudSyncCursor, b: CloudSyncCursor): number {
   return aId < bId ? -1 : aId > bId ? 1 : 0;
 }
 
+function cursorForRecord(record: CloudRecord): CloudSyncCursor {
+  return { updatedAt: record.updatedAt, recordId: `${record.kind}:${record.id}` };
+}
+
 function validatePage(
   page: Awaited<ReturnType<CloudProviderAdapter['pullChanges']>>,
   workspaceId: string,
@@ -265,6 +273,7 @@ function validatePage(
   if (!page || !Array.isArray(page.records) || typeof page.hasMore !== 'boolean') {
     throw new Error('Cloud provider returned an invalid sync page.');
   }
+  let lastRecordCursor = previousCursor;
   for (const record of page.records) {
     if (
       record.workspaceId !== workspaceId ||
@@ -281,6 +290,11 @@ function validatePage(
     ) {
       throw new Error('Cloud provider returned a malformed or cross-workspace record.');
     }
+    const currentCursor = cursorForRecord(record);
+    if (lastRecordCursor && compareCursors(currentCursor, lastRecordCursor) <= 0) {
+      throw new Error('Cloud provider returned records outside stable cursor order.');
+    }
+    lastRecordCursor = currentCursor;
   }
   if (page.hasMore && (page.records.length === 0 || !page.nextCursor)) {
     throw new Error('Cloud provider reported more records without advancing its cursor.');
@@ -296,6 +310,14 @@ function validatePage(
     if (previousCursor && compareCursors(page.nextCursor, previousCursor) <= 0) {
       throw new Error('Cloud provider returned a non-advancing sync cursor.');
     }
+    if (
+      !lastRecordCursor ||
+      compareCursors(page.nextCursor, lastRecordCursor) !== 0
+    ) {
+      throw new Error('Cloud provider cursor does not match the last record in its page.');
+    }
+  } else if (page.records.length > 0) {
+    throw new Error('Cloud provider omitted the cursor for a non-empty page.');
   }
 }
 

@@ -28,7 +28,7 @@ create table if not exists public.dropkeep_records (
   record_id text not null check (char_length(record_id) between 1 and 512),
   payload jsonb not null default '{}'::jsonb,
   version bigint not null default 1 check (version > 0),
-  updated_at timestamptz not null default now(),
+  updated_at timestamptz not null default date_trunc('milliseconds', now()),
   deleted_at timestamptz,
   created_by uuid not null default auth.uid() references auth.users(id),
   updated_by uuid not null default auth.uid() references auth.users(id),
@@ -36,7 +36,7 @@ create table if not exists public.dropkeep_records (
 );
 
 create index if not exists dropkeep_records_sync_cursor_idx
-  on public.dropkeep_records (workspace_id, updated_at, record_id);
+  on public.dropkeep_records (workspace_id, updated_at, record_kind, record_id);
 
 create table if not exists public.dropkeep_mutations (
   workspace_id uuid not null references public.dropkeep_workspaces(id) on delete cascade,
@@ -180,6 +180,25 @@ drop trigger if exists dropkeep_record_identity_immutable on public.dropkeep_rec
 create trigger dropkeep_record_identity_immutable
 before update on public.dropkeep_records
 for each row execute function private.dropkeep_prevent_record_identity_change();
+
+create or replace function private.dropkeep_normalize_record_timestamps()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $dropkeep$
+begin
+  new.updated_at := date_trunc('milliseconds', new.updated_at);
+  if new.deleted_at is not null then
+    new.deleted_at := date_trunc('milliseconds', new.deleted_at);
+  end if;
+  return new;
+end;
+$dropkeep$;
+
+drop trigger if exists dropkeep_record_timestamps_normalized on public.dropkeep_records;
+create trigger dropkeep_record_timestamps_normalized
+before insert or update on public.dropkeep_records
+for each row execute function private.dropkeep_normalize_record_timestamps();
 
 create or replace function private.dropkeep_prevent_attachment_identity_change()
 returns trigger
@@ -389,7 +408,7 @@ begin
       continue;
     end if;
 
-    mutation_time := clock_timestamp();
+    mutation_time := date_trunc('milliseconds', clock_timestamp());
     record_deleted_at := null;
     if jsonb_typeof(item->'payload'->'deletedAt') = 'number' then
       record_deleted_at := to_timestamp((item->'payload'->>'deletedAt')::double precision / 1000.0);
@@ -494,7 +513,10 @@ as $dropkeep$
       or r.updated_at > cursor_updated_at
       or (
         r.updated_at = cursor_updated_at
-        and (r.record_kind || ':' || r.record_id) > coalesce(cursor_record_key, '')
+        and (r.record_kind, r.record_id) > (
+          split_part(coalesce(cursor_record_key, ''), ':', 1),
+          substring(coalesce(cursor_record_key, '') from position(':' in coalesce(cursor_record_key, '')) + 1)
+        )
       )
     )
   order by r.updated_at, r.record_kind, r.record_id
@@ -530,6 +552,7 @@ revoke all on function private.dropkeep_add_workspace_owner() from public, anon;
 revoke all on function private.dropkeep_prevent_record_identity_change() from public, anon;
 revoke all on function private.dropkeep_prevent_workspace_identity_change() from public, anon;
 revoke all on function private.dropkeep_prevent_attachment_identity_change() from public, anon;
+revoke all on function private.dropkeep_normalize_record_timestamps() from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;
 revoke all on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) from public, anon;
 grant execute on function private.dropkeep_is_workspace_member(uuid) to authenticated;

@@ -3,6 +3,9 @@
 -- The browser must use only the project's publishable key; never service_role.
 
 create extension if not exists pgcrypto;
+create schema if not exists private;
+revoke all on schema private from public, anon;
+grant usage on schema private to authenticated;
 
 create table if not exists public.dropkeep_workspaces (
   id uuid primary key default gen_random_uuid(),
@@ -65,7 +68,7 @@ create index if not exists dropkeep_mutations_workspace_accepted_idx
 
 -- These SECURITY DEFINER helpers read membership without exposing the membership
 -- table or creating recursive RLS policies. search_path is pinned deliberately.
-create or replace function public.dropkeep_is_workspace_member(target_workspace_id uuid)
+create or replace function private.dropkeep_is_workspace_member(target_workspace_id uuid)
 returns boolean
 language sql
 stable
@@ -73,7 +76,7 @@ security definer
 set search_path = public, pg_temp
 set row_security = off
 as $$
-  select exists (
+  select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id = target_workspace_id
@@ -81,7 +84,7 @@ as $$
   );
 $$;
 
-create or replace function public.dropkeep_can_edit_workspace(target_workspace_id uuid)
+create or replace function private.dropkeep_can_edit_workspace(target_workspace_id uuid)
 returns boolean
 language sql
 stable
@@ -89,7 +92,7 @@ security definer
 set search_path = public, pg_temp
 set row_security = off
 as $$
-  select exists (
+  select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id = target_workspace_id
@@ -98,7 +101,7 @@ as $$
   );
 $$;
 
-create or replace function public.dropkeep_is_workspace_owner(target_workspace_id uuid)
+create or replace function private.dropkeep_is_workspace_owner(target_workspace_id uuid)
 returns boolean
 language sql
 stable
@@ -106,7 +109,7 @@ security definer
 set search_path = public, pg_temp
 set row_security = off
 as $$
-  select exists (
+  select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id = target_workspace_id
@@ -115,7 +118,7 @@ as $$
   );
 $$;
 
-create or replace function public.dropkeep_add_workspace_owner()
+create or replace function private.dropkeep_add_workspace_owner()
 returns trigger
 language plpgsql
 security definer
@@ -123,6 +126,9 @@ set search_path = public, pg_temp
 set row_security = off
 as $$
 begin
+  if auth.uid() is null or auth.uid() <> new.owner_id then
+    raise exception 'workspace owner must match the authenticated user' using errcode = '42501';
+  end if;
   insert into public.dropkeep_workspace_members (workspace_id, user_id, role)
   values (new.id, new.owner_id, 'owner')
   on conflict (workspace_id, user_id) do nothing;
@@ -133,10 +139,10 @@ $$;
 drop trigger if exists dropkeep_workspace_owner_membership on public.dropkeep_workspaces;
 create trigger dropkeep_workspace_owner_membership
 after insert on public.dropkeep_workspaces
-for each row execute function public.dropkeep_add_workspace_owner();
+for each row execute function private.dropkeep_add_workspace_owner();
 
 -- A storage object path is <workspace UUID>/<attachment ID>.
-create or replace function public.dropkeep_storage_can_read(object_name text)
+create or replace function private.dropkeep_storage_can_read(object_name text)
 returns boolean
 language sql
 stable
@@ -144,7 +150,7 @@ security definer
 set search_path = public, pg_temp
 set row_security = off
 as $$
-  select exists (
+  select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id::text = split_part(object_name, '/', 1)
@@ -152,7 +158,7 @@ as $$
   );
 $$;
 
-create or replace function public.dropkeep_storage_can_write(object_name text)
+create or replace function private.dropkeep_storage_can_write(object_name text)
 returns boolean
 language sql
 stable
@@ -160,7 +166,7 @@ security definer
 set search_path = public, pg_temp
 set row_security = off
 as $$
-  select exists (
+  select auth.uid() is not null and exists (
     select 1
     from public.dropkeep_workspace_members m
     where m.workspace_id::text = split_part(object_name, '/', 1)
@@ -178,7 +184,7 @@ alter table public.dropkeep_attachments enable row level security;
 drop policy if exists dropkeep_workspaces_select on public.dropkeep_workspaces;
 create policy dropkeep_workspaces_select
   on public.dropkeep_workspaces for select to authenticated
-  using (public.dropkeep_is_workspace_member(id));
+  using (private.dropkeep_is_workspace_member(id));
 
 drop policy if exists dropkeep_workspaces_insert on public.dropkeep_workspaces;
 create policy dropkeep_workspaces_insert
@@ -188,63 +194,63 @@ create policy dropkeep_workspaces_insert
 drop policy if exists dropkeep_workspaces_update on public.dropkeep_workspaces;
 create policy dropkeep_workspaces_update
   on public.dropkeep_workspaces for update to authenticated
-  using (public.dropkeep_is_workspace_owner(id))
+  using (private.dropkeep_is_workspace_owner(id))
   with check (owner_id = auth.uid());
 
 drop policy if exists dropkeep_workspaces_delete on public.dropkeep_workspaces;
 create policy dropkeep_workspaces_delete
   on public.dropkeep_workspaces for delete to authenticated
-  using (public.dropkeep_is_workspace_owner(id));
+  using (private.dropkeep_is_workspace_owner(id));
 
 drop policy if exists dropkeep_members_select on public.dropkeep_workspace_members;
 create policy dropkeep_members_select
   on public.dropkeep_workspace_members for select to authenticated
   using (
     user_id = auth.uid()
-    or public.dropkeep_is_workspace_member(workspace_id)
+    or private.dropkeep_is_workspace_member(workspace_id)
   );
 
 drop policy if exists dropkeep_records_select on public.dropkeep_records;
 create policy dropkeep_records_select
   on public.dropkeep_records for select to authenticated
-  using (public.dropkeep_is_workspace_member(workspace_id));
+  using (private.dropkeep_is_workspace_member(workspace_id));
 
 drop policy if exists dropkeep_records_insert on public.dropkeep_records;
 create policy dropkeep_records_insert
   on public.dropkeep_records for insert to authenticated
-  with check (public.dropkeep_can_edit_workspace(workspace_id));
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_records_update on public.dropkeep_records;
 create policy dropkeep_records_update
   on public.dropkeep_records for update to authenticated
-  using (public.dropkeep_can_edit_workspace(workspace_id))
-  with check (public.dropkeep_can_edit_workspace(workspace_id));
+  using (private.dropkeep_can_edit_workspace(workspace_id))
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_mutations_insert on public.dropkeep_mutations;
 create policy dropkeep_mutations_insert
   on public.dropkeep_mutations for insert to authenticated
-  with check (public.dropkeep_can_edit_workspace(workspace_id));
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_attachments_select on public.dropkeep_attachments;
 create policy dropkeep_attachments_select
   on public.dropkeep_attachments for select to authenticated
-  using (public.dropkeep_is_workspace_member(workspace_id));
+  using (private.dropkeep_is_workspace_member(workspace_id));
 
 drop policy if exists dropkeep_attachments_insert on public.dropkeep_attachments;
 create policy dropkeep_attachments_insert
   on public.dropkeep_attachments for insert to authenticated
-  with check (public.dropkeep_can_edit_workspace(workspace_id));
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments;
 create policy dropkeep_attachments_update
   on public.dropkeep_attachments for update to authenticated
-  using (public.dropkeep_can_edit_workspace(workspace_id))
-  with check (public.dropkeep_can_edit_workspace(workspace_id));
+  using (private.dropkeep_can_edit_workspace(workspace_id))
+  with check (private.dropkeep_can_edit_workspace(workspace_id));
 
 drop policy if exists dropkeep_attachments_delete on public.dropkeep_attachments;
 create policy dropkeep_attachments_delete
   on public.dropkeep_attachments for delete to authenticated
-  using (public.dropkeep_can_edit_workspace(workspace_id));
+  using (private.dropkeep_can_edit_workspace(workspace_id));
 
 -- Apply each outbox batch in one transaction. The operation ID makes retries safe.
 create or replace function public.dropkeep_apply_mutations(
@@ -274,18 +280,21 @@ begin
   if jsonb_array_length(mutations) > 100 then
     raise exception 'mutation batch exceeds 100 items' using errcode = '22023';
   end if;
-  if not public.dropkeep_can_edit_workspace(target_workspace_id) then
+  if not private.dropkeep_can_edit_workspace(target_workspace_id) then
     raise exception 'workspace write access denied' using errcode = '42501';
   end if;
 
   for item in select value from jsonb_array_elements(mutations)
   loop
     item_workspace_id := (item->>'workspaceId')::uuid;
-    if item_workspace_id <> target_workspace_id then
+    if item_workspace_id is null or item_workspace_id <> target_workspace_id then
       raise exception 'mutation workspace does not match request workspace' using errcode = '22023';
     end if;
 
     operation_id_value := (item->>'operationId')::uuid;
+    if operation_id_value is null then
+      raise exception 'invalid operation ID' using errcode = '22023';
+    end if;
     device_id_value := item->>'deviceId';
     entity_kind_value := item->>'entityKind';
     entity_id_value := item->>'entityId';
@@ -294,19 +303,20 @@ begin
     if device_id_value is null or char_length(device_id_value) not between 1 and 160 then
       raise exception 'invalid device ID' using errcode = '22023';
     end if;
-    if entity_kind_value not in ('note', 'folder', 'note-version', 'tombstone') then
+    if entity_kind_value is null or entity_kind_value not in ('note', 'folder', 'note-version', 'tombstone') then
       raise exception 'invalid entity kind' using errcode = '22023';
     end if;
     if entity_id_value is null or char_length(entity_id_value) not between 1 and 256 then
       raise exception 'invalid entity ID' using errcode = '22023';
     end if;
-    if operation_value not in ('upsert', 'delete') then
+    if operation_value is null or operation_value not in ('upsert', 'delete') then
       raise exception 'invalid mutation operation' using errcode = '22023';
     end if;
     if operation_value = 'upsert' and (not (item ? 'payload') or item->'payload' = 'null'::jsonb) then
       raise exception 'upsert mutation requires a JSON payload' using errcode = '22023';
     end if;
 
+    inserted_operation_id := null;
     insert into public.dropkeep_mutations (
       workspace_id, operation_id, device_id, entity_kind, entity_id, operation
     )
@@ -344,7 +354,7 @@ begin
       on conflict (workspace_id, record_kind, record_id)
       do update set
         payload = excluded.payload,
-        version = public.dropkeep_records.version + 1,
+        version = dropkeep_records.version + 1,
         updated_at = excluded.updated_at,
         deleted_at = excluded.deleted_at,
         updated_by = auth.uid();
@@ -370,7 +380,7 @@ begin
       on conflict (workspace_id, record_kind, record_id)
       do update set
         payload = excluded.payload,
-        version = public.dropkeep_records.version + 1,
+        version = dropkeep_records.version + 1,
         updated_at = excluded.updated_at,
         deleted_at = null,
         updated_by = auth.uid();
@@ -400,17 +410,17 @@ grant select, insert, update on public.dropkeep_records to authenticated;
 grant insert on public.dropkeep_mutations to authenticated;
 grant select, insert, update, delete on public.dropkeep_attachments to authenticated;
 
-revoke all on function public.dropkeep_is_workspace_member(uuid) from public, anon;
-revoke all on function public.dropkeep_can_edit_workspace(uuid) from public, anon;
-revoke all on function public.dropkeep_is_workspace_owner(uuid) from public, anon;
-revoke all on function public.dropkeep_storage_can_read(text) from public, anon;
-revoke all on function public.dropkeep_storage_can_write(text) from public, anon;
+revoke all on function private.dropkeep_is_workspace_member(uuid) from public, anon;
+revoke all on function private.dropkeep_can_edit_workspace(uuid) from public, anon;
+revoke all on function private.dropkeep_is_workspace_owner(uuid) from public, anon;
+revoke all on function private.dropkeep_storage_can_read(text) from public, anon;
+revoke all on function private.dropkeep_storage_can_write(text) from public, anon;
 revoke all on function public.dropkeep_apply_mutations(uuid, jsonb) from public, anon;
-grant execute on function public.dropkeep_is_workspace_member(uuid) to authenticated;
-grant execute on function public.dropkeep_can_edit_workspace(uuid) to authenticated;
-grant execute on function public.dropkeep_is_workspace_owner(uuid) to authenticated;
-grant execute on function public.dropkeep_storage_can_read(text) to authenticated;
-grant execute on function public.dropkeep_storage_can_write(text) to authenticated;
+grant execute on function private.dropkeep_is_workspace_member(uuid) to authenticated;
+grant execute on function private.dropkeep_can_edit_workspace(uuid) to authenticated;
+grant execute on function private.dropkeep_is_workspace_owner(uuid) to authenticated;
+grant execute on function private.dropkeep_storage_can_read(text) to authenticated;
+grant execute on function private.dropkeep_storage_can_write(text) to authenticated;
 grant execute on function public.dropkeep_apply_mutations(uuid, jsonb) to authenticated;
 
 -- Private object storage; every object key starts with its workspace UUID.
@@ -423,7 +433,7 @@ create policy dropkeep_attachment_objects_read
   on storage.objects for select to authenticated
   using (
     bucket_id = 'dropkeep-attachments'
-    and public.dropkeep_storage_can_read(name)
+    and private.dropkeep_storage_can_read(name)
   );
 
 drop policy if exists dropkeep_attachment_objects_insert on storage.objects;
@@ -431,7 +441,7 @@ create policy dropkeep_attachment_objects_insert
   on storage.objects for insert to authenticated
   with check (
     bucket_id = 'dropkeep-attachments'
-    and public.dropkeep_storage_can_write(name)
+    and private.dropkeep_storage_can_write(name)
   );
 
 drop policy if exists dropkeep_attachment_objects_update on storage.objects;
@@ -439,11 +449,11 @@ create policy dropkeep_attachment_objects_update
   on storage.objects for update to authenticated
   using (
     bucket_id = 'dropkeep-attachments'
-    and public.dropkeep_storage_can_write(name)
+    and private.dropkeep_storage_can_write(name)
   )
   with check (
     bucket_id = 'dropkeep-attachments'
-    and public.dropkeep_storage_can_write(name)
+    and private.dropkeep_storage_can_write(name)
   );
 
 drop policy if exists dropkeep_attachment_objects_delete on storage.objects;
@@ -451,7 +461,7 @@ create policy dropkeep_attachment_objects_delete
   on storage.objects for delete to authenticated
   using (
     bucket_id = 'dropkeep-attachments'
-    and public.dropkeep_storage_can_write(name)
+    and private.dropkeep_storage_can_write(name)
   );
 
 -- Realtime is only a change notification. Clients still re-fetch through RLS.

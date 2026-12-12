@@ -1,6 +1,6 @@
 # Cloud storage, accounts and collaboration architecture
 
-Status: provider-neutral contract, configuration safeguards, local account namespaces and a provider-neutral sync engine are implemented. A Supabase RLS schema bootstrap is included but has not been applied to a project. Provider adapters, authentication UI and live remote synchronization are not implemented yet.
+Status: provider-neutral contract, configuration safeguards, local account namespaces, a provider-neutral sync engine and a Supabase browser adapter are implemented. The Supabase RLS schema bootstrap has not been applied to a project. The adapter is not yet wired into the workspace UI, and no live remote synchronization has been enabled.
 
 ## Product decision
 
@@ -31,7 +31,11 @@ This engine is a tested foundation, not an enabled product feature yet. No provi
 
 The same module validates Supabase project origins and browser-safe publishable keys, rejects Supabase secret/service-role keys, validates Neon API origins, and strips Local-only notes plus device-specific attachment and embedding references from cloud note payloads. A note with attachments is withheld until the adapter supplies a remote object key for every attachment, preventing a metadata-only sync that would create broken downloads. Immutable history is serialized as separate records. This is a foundation only: it does not connect to a provider or perform remote writes.
 
-Both adapters must implement the following operations:
+The Supabase adapter in `src/lib/supabaseCloudAdapter.ts` currently implements password-based Supabase Auth, refresh-token persistence in the active subject's IndexedDB profile, workspace listing, cursor-paged PostgREST pulls, mutation RPC pushes, private Storage upload/download and Realtime change notifications. It uses the provider's HTTP/WebSocket protocols directly and does not add an SDK dependency. Its adapter tests use mocked protocol responses; they are not a substitute for testing against a real Supabase project.
+
+Supabase sign-in currently supports email/password only. OAuth, magic-link/OTP flows, workspace creation/invites and workspace UI integration remain outstanding. A temporary network failure during session restoration preserves the refresh token rather than silently erasing the user's session.
+
+The Neon adapter must implement the same operations:
 
 - connect / restore session / disconnect
 - identify the current provider user
@@ -91,7 +95,7 @@ Realtime is a notification/refresh channel, not the source of truth. Clients re-
 1. [x] Define the provider-neutral contract and validate browser-safe provider configuration.
 2. [x] Add provider-subject local storage namespaces while preserving the existing local profile and its keys; flush and hydrate profile changes safely.
 3. [x] Add a Supabase workspace/RLS schema bootstrap, private attachment bucket policies, a validated idempotent mutation RPC and stable cursor pull RPC. Direct browser writes to record/mutation tables are withheld; the server rejects Local-only notes and note attachments without workspace-owned uploaded objects. The SQL has not been applied to a real project.
-4. Add the Supabase adapter, including Auth, session storage, attachment Storage, durable outbox and integration tests.
+4. [x] Add the Supabase browser adapter for password Auth, IndexedDB-backed sessions, workspace listing, RPC sync, private Storage and Realtime; add protocol-level unit tests. Real-project integration tests and OAuth/OTP flows remain outstanding.
 5. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
 6. Add workspace membership, invites, roles, note-level realtime refresh and presence.
 7. Add conflict hardening, provider session lifecycle, recovery and migration between providers.

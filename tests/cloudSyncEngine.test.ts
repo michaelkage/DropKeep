@@ -208,7 +208,7 @@ describe('cloud sync engine', () => {
     const provider = adapter({
       async pullChanges() {
         return {
-          records: [record({ id: 'note-1', updatedAt: 200 })],
+          records: [],
           nextCursor: cursor({ updatedAt: 200, recordId: 'note:note-1' }),
           hasMore: false,
         };

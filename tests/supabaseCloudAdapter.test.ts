@@ -204,6 +204,44 @@ describe('Supabase cloud adapter', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/rpc/dropkeep_apply_mutations'))).toBe(true);
   });
 
+  it('serializes concurrent refreshes so a rotating refresh token is only used once', async () => {
+    const sessions = createSessionStore();
+    let refreshCalls = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('grant_type=password')) {
+        return jsonResponse(authResponse({ expires_at: 1 }));
+      }
+      if (url.includes('grant_type=refresh_token')) {
+        refreshCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return jsonResponse(authResponse({
+          access_token: 'refreshed-access',
+          refresh_token: 'rotated-refresh',
+          expires_at: 9_999,
+        }));
+      }
+      if (url.includes('/dropkeep_workspace_members')) return jsonResponse([]);
+      if (url.includes('/rpc/dropkeep_pull_changes')) return jsonResponse([]);
+      throw new Error(`Unexpected request: ${url}`);
+    }) as unknown as typeof fetch;
+    const adapter = new SupabaseCloudAdapter({
+      fetch: fetcher,
+      sessionStore: sessions,
+      now: () => 100_000,
+    });
+    await adapter.connect(config, credentials);
+
+    await Promise.all([
+      adapter.listWorkspaces(),
+      adapter.pullChanges('workspace-1', null),
+    ]);
+
+    expect(refreshCalls).toBe(1);
+    const saved = [...sessions.values.values()][0] as { refreshToken: string };
+    expect(saved.refreshToken).toBe('rotated-refresh');
+  });
+
   it('rejects missing credentials and privileged project keys before making requests', async () => {
     const fetcher = vi.fn() as unknown as typeof fetch;
     const adapter = new SupabaseCloudAdapter({ fetch: fetcher, sessionStore: createSessionStore() });

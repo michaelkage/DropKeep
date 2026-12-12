@@ -28,6 +28,9 @@ import {
   saveSettings,
   saveSyncConflicts,
   saveSyncOutbox,
+  getActiveStorageProfile,
+  setActiveStorageProfile,
+  ACTIVE_STORAGE_PROFILE_STORAGE_KEY,
 } from '../lib/storage';
 
 const SYNC_CHANNEL_NAME = 'dropkeep-workspace-sync';
@@ -67,7 +70,12 @@ export function useWorkspaceStore() {
   const postSyncEvent = useCallback((type: 'notes-updated' | 'folders-updated' | 'settings-updated') => {
     if (suppressBroadcastRef.current) return;
     try {
-      broadcastRef.current?.postMessage({ type, tabId: tabIdRef.current, updatedAt: Date.now() });
+      broadcastRef.current?.postMessage({
+        type,
+        tabId: tabIdRef.current,
+        profileId: getActiveStorageProfile(),
+        updatedAt: Date.now(),
+      });
     } catch {
       // Ignore closed channel errors
     }
@@ -132,8 +140,12 @@ export function useWorkspaceStore() {
     broadcastRef.current = channel;
 
     channel.onmessage = async (event: MessageEvent) => {
-      const payload = event.data as { type?: string; tabId?: string } | null;
-      if (!payload || payload.tabId === tabIdRef.current) return;
+      const payload = event.data as { type?: string; tabId?: string; profileId?: string } | null;
+      if (
+        !payload ||
+        payload.tabId === tabIdRef.current ||
+        (payload.profileId && payload.profileId !== getActiveStorageProfile())
+      ) return;
       suppressBroadcastRef.current = true;
       try {
         if (payload.type === 'notes-updated') {
@@ -180,6 +192,94 @@ export function useWorkspaceStore() {
     await saveNotes(notesRef.current);
     postSyncEvent('notes-updated');
   }, [postSyncEvent]);
+
+  /**
+   * Flushes the current profile before switching namespaces, then clears every
+   * in-memory workspace collection before hydrating the destination profile.
+   * Provider identity must be converted to a stable provider:subject profile ID.
+   */
+  const switchStorageProfile = useCallback(async (profileId: string) => {
+    if (profileId === getActiveStorageProfile()) return;
+
+    await flushPendingNotesSave();
+    await Promise.all([
+      saveFolders(foldersRef.current),
+      saveSettings(settingsRef.current),
+      savePurgedIds(purgedRef.current),
+      saveSyncOutbox(outboxRef.current),
+      saveSyncConflicts(syncConflicts),
+      saveOfflineAiQueue(offlineAiQueueRef.current),
+      saveQuarantinedRecords(quarantinedRecords),
+    ]);
+
+    pendingNotesDirtyRef.current = false;
+    if (pendingNotesTimerRef.current !== null) {
+      window.clearTimeout(pendingNotesTimerRef.current);
+      pendingNotesTimerRef.current = null;
+    }
+
+    setHydrated(false);
+    setNotes([]);
+    setFolders(DEFAULT_FOLDERS);
+    setSettings(DEFAULT_SETTINGS);
+    setPurgedIds({});
+    setSyncOutbox([]);
+    setSyncConflicts([]);
+    setOfflineAiQueue([]);
+    setQuarantinedRecords([]);
+
+    setActiveStorageProfile(profileId);
+
+    const [
+      loadedNotes,
+      loadedFolders,
+      loadedSettings,
+      loadedPurged,
+      loadedOutbox,
+      loadedConflicts,
+      loadedOfflineAi,
+      loadedQuarantine,
+    ] = await Promise.all([
+      loadNotes(),
+      loadFolders(),
+      loadSettings(),
+      loadPurgedIds(),
+      loadSyncOutbox(),
+      loadSyncConflicts(),
+      loadOfflineAiQueue(),
+      loadQuarantinedRecords(),
+    ]);
+
+    setNotes(loadedNotes);
+    setFolders(loadedFolders);
+    setSettings(loadedSettings);
+    setPurgedIds(loadedPurged);
+    setSyncOutbox(loadedOutbox);
+    setSyncConflicts(loadedConflicts);
+    setOfflineAiQueue(loadedOfflineAi);
+    setQuarantinedRecords(loadedQuarantine);
+    applyTheme(loadedSettings.theme);
+    setHydrated(true);
+  }, [
+    applyTheme,
+    flushPendingNotesSave,
+    quarantinedRecords,
+    syncConflicts,
+  ]);
+
+  // Keep other open tabs on the same profile without ever merging their state.
+  useEffect(() => {
+    const onStorageProfileChange = (event: StorageEvent) => {
+      if (
+        event.key !== ACTIVE_STORAGE_PROFILE_STORAGE_KEY ||
+        !event.newValue ||
+        event.newValue === getActiveStorageProfile()
+      ) return;
+      void switchStorageProfile(event.newValue);
+    };
+    window.addEventListener('storage', onStorageProfileChange);
+    return () => window.removeEventListener('storage', onStorageProfileChange);
+  }, [switchStorageProfile]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -318,6 +418,8 @@ export function useWorkspaceStore() {
     clearQuarantinedRecords,
     hydrateNoteHistory,
     flushPendingNotesSave,
+    switchStorageProfile,
+    storageProfileId: getActiveStorageProfile(),
     enqueueOfflineAiTask,
     hydrated,
     notesRef,

@@ -59,7 +59,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 describe('Supabase cloud adapter', () => {
   it('signs in with password auth and persists refresh tokens under the provider subject', async () => {
     const sessions = createSessionStore();
-    const fetcher = vi.fn(async () => jsonResponse(authResponse())) as unknown as typeof fetch;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(authResponse()));
+    const fetcher = fetchMock as unknown as typeof fetch;
     const adapter = new SupabaseCloudAdapter({
       fetch: fetcher,
       sessionStore: sessions,
@@ -75,7 +76,7 @@ describe('Supabase cloud adapter', () => {
     });
     expect(result.sessionHandle).toBe('supabase:f2cce12e-6dd8-44ce-9b1a-1d7fb06dca30');
     expect(sessions.values.has(result.sessionHandle)).toBe(true);
-    expect(String(fetcher.mock.calls[0][0])).toContain('/auth/v1/token?grant_type=password');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/auth/v1/token?grant_type=password');
   });
 
   it('maps stable cursor pages and returns a null cursor for an empty page', async () => {
@@ -169,14 +170,15 @@ describe('Supabase cloud adapter', () => {
   });
 
   it('sends mutation batches through the validated server RPC', async () => {
-    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).includes('/auth/v1/token')) return jsonResponse(authResponse());
       return jsonResponse({
         acceptedOperationIds: ['7c3f7e0c-2d1a-4a4e-9a4a-3b1a3f6f8e10'],
         rejected: [],
         serverTime: 1_800_000_000_000,
       });
-    }) as unknown as typeof fetch;
+    });
+    const fetcher = fetchMock as unknown as typeof fetch;
     const adapter = new SupabaseCloudAdapter({
       fetch: fetcher,
       sessionStore: createSessionStore(),
@@ -199,7 +201,7 @@ describe('Supabase cloud adapter', () => {
       rejected: [],
       serverTime: 1_800_000_000_000,
     });
-    expect(fetcher.mock.calls.some(([url]) => String(url).includes('/rpc/dropkeep_apply_mutations'))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/rpc/dropkeep_apply_mutations'))).toBe(true);
   });
 
   it('rejects missing credentials and privileged project keys before making requests', async () => {

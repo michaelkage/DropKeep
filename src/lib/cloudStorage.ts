@@ -71,6 +71,7 @@ export interface CloudMutation {
 
 export interface CloudSyncCursor {
   updatedAt: number;
+  /** Composite key in database sort order: "<record-kind>:<record-id>". */
   recordId: string;
 }
 

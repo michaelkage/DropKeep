@@ -22,6 +22,7 @@ import {
   KeyRound,
   Lightbulb,
   Link2,
+  MapPin,
   ListChecks,
   ListTree,
   Lock,
@@ -54,7 +55,6 @@ import {
 } from '../lib/aiCleanHelpers';
 import {
   computeBacklinks,
-  extractWikiLinks,
   formatDueAt,
   formatRelativeTime,
   looksLikeSacredContent,
@@ -76,6 +76,9 @@ import {
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { MarkdownChecklistView } from './MarkdownChecklistView';
+import { AdvancedNoteTools } from './AdvancedNoteTools';
+import { extractInternalLinkTitles } from '../lib/advancedWorkspace';
+import { DrawingCanvas } from './DrawingCanvas';
 import { AttachmentItem } from './AttachmentPreview';
 import { NOTE_COLOR_CLASSES } from './NoteCard';
 
@@ -144,6 +147,7 @@ interface NoteEditorModalProps {
   onSnoozeReminder?: (noteId: string, preset: '15m' | '1h' | 'tomorrow9am') => void;
   onCompleteRecurring?: (noteId: string) => void;
   onClose: () => void;
+  onDuplicateNote: (note: Note) => void;
   onSave: (
     noteId: string,
     updates: Partial<Note>,
@@ -174,6 +178,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   onSnoozeReminder,
   onCompleteRecurring,
   onClose,
+  onDuplicateNote,
   onSave,
   onAttachFilesToNote,
   onRestoreVersion,
@@ -190,10 +195,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [customFolderMode, setCustomFolderMode] = useState(false);
   const [tagsText, setTagsText] = useState(note.tags.join(', '));
   const [color, setColor] = useState<NoteColor>(note.color || 'default');
+  const [background, setBackground] = useState(note.background || '');
   const [isPinned, setIsPinned] = useState(note.isPinned);
+  const [isLocalOnly, setIsLocalOnly] = useState(Boolean(note.isLocalOnly));
   const [isLocked, setIsLocked] = useState(note.isLocked);
   const [dueAt, setDueAt] = useState<number | null>(note.dueAt ?? null);
   const [recurrence, setRecurrence] = useState<NoteRecurrence>(note.recurrence || 'none');
+  const [reminderLocation, setReminderLocation] = useState(note.reminderLocation);
+  const [locationRadius, setLocationRadius] = useState(note.reminderLocation?.radiusMeters ?? 250);
+  const [locationBusy, setLocationBusy] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>(note.attachments || []);
   const [relatedNoteIds, setRelatedNoteIds] = useState<string[]>(note.relatedNoteIds || []);
 
@@ -226,7 +236,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
 
   // Wiki-link & slash-command popovers inside editor textarea
-  const [wikiTrigger, setWikiTrigger] = useState<{ start: number; query: string } | null>(null);
+  const [wikiTrigger, setWikiTrigger] = useState<{ start: number; query: string; syntax?: 'wiki' | 'mention' } | null>(null);
   const [slashTrigger, setSlashTrigger] = useState<{ start: number; query: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -243,10 +253,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     setCustomFolderMode(false);
     setTagsText(note.tags.join(', '));
     setColor(note.color || 'default');
+    setBackground(note.background || '');
     setIsPinned(note.isPinned);
+    setIsLocalOnly(Boolean(note.isLocalOnly));
     setIsLocked(note.isLocked);
     setDueAt(note.dueAt ?? null);
     setRecurrence(note.recurrence || 'none');
+    setReminderLocation(note.reminderLocation);
+    setLocationRadius(note.reminderLocation?.radiusMeters ?? 250);
+    setLocationBusy(false);
     setAttachments(note.attachments || []);
     setRelatedNoteIds(note.relatedNoteIds || []);
     setViewMode(note.isLocked ? 'raw' : 'interactive');
@@ -306,7 +321,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const normalizedFolder = normalizeFolderPath(folder);
 
   const syncWikiLinkIds = (textVal: string, currentIds: string[]): string[] => {
-    const titles = extractWikiLinks(textVal).map((t) => t.toLowerCase());
+    const titles = extractInternalLinkTitles(textVal).map((t) => t.toLowerCase());
     if (titles.length === 0) return currentIds;
     const set = new Set(currentIds);
     for (const candidate of allNotes) {
@@ -325,10 +340,14 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       normalizedFolder !== note.folder ||
       tagsText !== note.tags.join(', ') ||
       color !== note.color ||
+      background !== (note.background || '') ||
       isPinned !== note.isPinned ||
+      isLocalOnly !== Boolean(note.isLocalOnly) ||
       isLocked !== note.isLocked ||
       (dueAt ?? null) !== (note.dueAt ?? null) ||
       recurrence !== (note.recurrence || 'none') ||
+      JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) ||
+      (reminderLocation?.radiusMeters ?? locationRadius) !== (note.reminderLocation?.radiusMeters ?? locationRadius) ||
       attachments.length !== (note.attachments || []).length ||
       relatedNoteIds.length !== (note.relatedNoteIds || []).length);
 
@@ -343,11 +362,15 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         folder: normalizedFolder,
         tags: parseTags(tagsText),
         color,
+        background: background || undefined,
         isPinned,
         isLocked,
+        isLocalOnly,
         dueAt,
         recurrence: dueAt !== null ? recurrence : 'none',
         remindedAt: dueAt !== (note.dueAt ?? null) ? undefined : note.remindedAt,
+        reminderLocation: reminderLocation ? { ...reminderLocation, radiusMeters: locationRadius } : undefined,
+        locationRemindedAt: JSON.stringify(reminderLocation || null) !== JSON.stringify(note.reminderLocation || null) || locationRadius !== (note.reminderLocation?.radiusMeters ?? 250) ? undefined : note.locationRemindedAt,
         attachments,
         relatedNoteIds: syncedRelated,
       },
@@ -411,6 +434,18 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setWikiTrigger({
         start: cursorPos - wikiMatch[0].length,
         query: wikiMatch[1].toLowerCase(),
+        syntax: 'wiki',
+      });
+      setSlashTrigger(null);
+      return;
+    }
+    const mentionMatch = /(?:^|\s)@([^\n,;]*)$/.exec(before);
+    if (mentionMatch) {
+      const atOffset = mentionMatch[0].lastIndexOf('@');
+      setWikiTrigger({
+        start: cursorPos - mentionMatch[0].length + atOffset,
+        query: mentionMatch[1].trim().toLowerCase(),
+        syntax: 'mention',
       });
       setSlashTrigger(null);
       return;
@@ -454,7 +489,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
     if (!wikiTrigger || !el) return;
     const pos = el.selectionStart ?? content.length;
     const linkTitle = target.title.trim() || 'Untitled Note';
-    const insertion = `[[${linkTitle}]]`;
+    const insertion = wikiTrigger.syntax === 'mention' ? `@${linkTitle}` : `[[${linkTitle}]]`;
     const nextVal = content.slice(0, wikiTrigger.start) + insertion + content.slice(pos);
     const nextPos = wikiTrigger.start + insertion.length;
     const nextRelated = Array.from(new Set([...relatedNoteIds, target.id]));
@@ -1058,6 +1093,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         aria-modal="true"
         aria-label="Edit note"
         onClick={(e) => e.stopPropagation()}
+        style={background ? { backgroundColor: background } : undefined}
         className={`printable-note relative flex flex-col w-full ${modalMeasureClass} max-h-[94vh] sm:max-h-[89vh] rounded-t-3xl sm:rounded-2xl border shadow-2xl overflow-hidden ${cardSurface}`}
       >
         {/* Top Editor Toolbar */}
@@ -1154,6 +1190,17 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
             {!isCipherLocked && (
               <>
+                <button
+                  type="button"
+                  disabled={isCipherLocked || isLocked}
+                  onClick={() => onDuplicateNote(note)}
+                  title="Duplicate note"
+                  aria-label="Duplicate note"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Copy className="w-4 h-4" />
+                </button>
+
                 <button
                   type="button"
                   onClick={() => void handleCopyContent()}
@@ -1563,6 +1610,13 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                   </div>
                 )}
 
+                <AdvancedNoteTools title={title} content={content} onContentChange={setContent} onApplyTemplate={(nextTitle, nextContent) => { setTitle(nextTitle); setContent(nextContent); }} onNavigateMatch={(start, end) => { const editor = editorTextareaRef.current; if (editor) { editor.focus(); editor.setSelectionRange(start, end); } }} localOnly={isLocalOnly} onLocalOnlyChange={setIsLocalOnly} background={background} onBackgroundChange={setBackground} disabled={isCipherLocked || isLocked} />
+                <DrawingCanvas disabled={isCipherLocked} onSave={async (file) => {
+                  if (!onAttachFilesToNote) { onNotify('Attachment support is unavailable in this view.', 'error'); return; }
+                  await onAttachFilesToNote(note.id, [file]);
+                  onNotify('Drawing attached to note.');
+                }} />
+
                 {/* Wiki-Links & Slash Command Popover Menus */}
                 {wikiTrigger && wikiCandidates.length > 0 && (
                   <div className="no-print rounded-xl border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 shadow-lg p-1.5 space-y-0.5 max-w-sm">
@@ -1919,6 +1973,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                           <AttachmentItem
                             key={att.id}
                             attachment={att}
+                            transcriptSegments={note.transcriptSegments}
                             isVaultLocked={isVaultLocked}
                             onDecryptBlob={onDecryptAttachmentBlob}
                             onTranscribeAudio={
@@ -2122,6 +2177,85 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
                       }}
                       className="w-full min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100"
                     />
+                    <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1">
+                            <MapPin className="w-3 h-3" /> Location reminder
+                          </p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Alert when this device enters the saved area
+                          </p>
+                        </div>
+                        {reminderLocation ? (
+                          <button
+                            type="button"
+                            onClick={() => setReminderLocation(undefined)}
+                            className="text-[11px] font-medium text-rose-500 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={locationBusy || !navigator.geolocation}
+                            onClick={() => {
+                              if (!navigator.geolocation) {
+                                onNotify('Location reminders are not supported by this browser.', 'error');
+                                return;
+                              }
+                              setLocationBusy(true);
+                              void onEnsureReminderPermission?.();
+                              navigator.geolocation.getCurrentPosition(
+                                (position) => {
+                                  setReminderLocation({
+                                    latitude: position.coords.latitude,
+                                    longitude: position.coords.longitude,
+                                    radiusMeters: locationRadius,
+                                    label: 'saved location',
+                                  });
+                                  setLocationBusy(false);
+                                  onNotify('Location saved. DropKeep will alert when this device enters the area.');
+                                },
+                                (error) => {
+                                  setLocationBusy(false);
+                                  onNotify(
+                                    error.code === error.PERMISSION_DENIED
+                                      ? 'Location permission was denied. Enable it in browser settings to use this reminder.'
+                                      : 'Could not read your current location. Check device location services and try again.',
+                                    'error'
+                                  );
+                                },
+                                { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 }
+                              );
+                            }}
+                            className="rounded-md bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50"
+                          >
+                            {locationBusy ? 'Getting location…' : 'Use current location'}
+                          </button>
+                        )}
+                      </div>
+                      {reminderLocation && (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                            <MapPin className="inline w-3 h-3 mr-1" />
+                            Saved · {reminderLocation.latitude.toFixed(4)}, {reminderLocation.longitude.toFixed(4)}
+                          </p>
+                          <select
+                            aria-label="Location reminder radius"
+                            value={locationRadius}
+                            onChange={(event) => setLocationRadius(Number(event.target.value))}
+                            className="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px]"
+                          >
+                            <option value={100}>100 m</option>
+                            <option value={250}>250 m</option>
+                            <option value={500}>500 m</option>
+                            <option value={1000}>1 km</option>
+                            <option value={2000}>2 km</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
                     {dueAt !== null && (
                       <div className="mt-1.5 space-y-1.5">
                         <div className="flex items-center justify-between gap-2">

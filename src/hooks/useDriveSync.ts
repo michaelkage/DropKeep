@@ -198,7 +198,7 @@ export function useDriveSync({
 
         const result = await syncWorkspaceWithDrive({
           token,
-          localNotes: notesRef.current,
+          localNotes: notesRef.current.filter((note) => !note.isLocalOnly),
           localFolders: foldersRef.current,
           localPurgedIds: purgedRef.current,
           lastSyncedAt: settingsRef.current.lastSyncedAt || 0,
@@ -211,7 +211,13 @@ export function useDriveSync({
           onSyncProgress: (stage, completed, total) => setSyncProgress({ stage, completed, total }),
         });
 
-        setNotes(result.mergedNotes);
+        // Local-only notes remain in IndexedDB and never enter Drive merge payloads.
+        const localOnlyNotes = notesRef.current.filter((note) => note.isLocalOnly);
+        const localOnlyIds = new Set(localOnlyNotes.map((note) => note.id));
+        setNotes([
+          ...result.mergedNotes.filter((note) => !localOnlyIds.has(note.id)),
+          ...localOnlyNotes,
+        ]);
         setFolders(result.mergedFolders);
         setPurgedIds(result.mergedPurgedIds);
         if (result.quarantinedRecords.length > 0) {

@@ -38,6 +38,13 @@ export interface EncryptedPayload {
 
 export type NoteRecurrence = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
 
+export interface TranscriptSegment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 export interface Note {
   id: string;
   title: string;
@@ -49,6 +56,18 @@ export interface Note {
   isArchived: boolean;
   isLocked: boolean;
   isEncrypted?: boolean;
+  /** Never serialize this note into a cloud sync payload. */
+  isLocalOnly?: boolean;
+  /** Optional custom CSS-compatible background token or hex color. */
+  background?: string;
+  /** Reusable template identifier, when instantiated from a template. */
+  templateId?: string;
+  /** Location metadata only; geofence monitoring requires explicit platform permission. */
+  reminderLocation?: { latitude: number; longitude: number; radiusMeters: number; label?: string };
+  /** Timestamp of the last location-triggered reminder; prevents repeated alerts while nearby. */
+  locationRemindedAt?: number;
+  /** Timestamp-aligned voice transcript segments. */
+  transcriptSegments?: TranscriptSegment[];
   encryptedPayload?: EncryptedPayload;
   attachments: Attachment[];
   relatedNoteIds: string[];

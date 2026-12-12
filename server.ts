@@ -218,6 +218,56 @@ function startBridgeFileWatcher() {
 
 async function startServer() {
   const app = express();
+
+  // Allow a separately hosted static frontend (for example GitHub Pages) to use
+  // this API only when its exact origin is explicitly allow-listed.
+  const allowedFrontendOrigins = new Set(
+    (process.env.DROPKEEP_CORS_ORIGINS || '')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+  app.use((req, res, next) => {
+    const origin = req.header('origin');
+    if (!origin) {
+      next();
+      return;
+    }
+
+    const requestHost = req.header('x-forwarded-host') || req.header('host');
+    let isSameOrigin = false;
+    try {
+      isSameOrigin = Boolean(requestHost) && new URL(origin).host === requestHost;
+    } catch {
+      isSameOrigin = false;
+    }
+    if (isSameOrigin) {
+      next();
+      return;
+    }
+
+    if (!allowedFrontendOrigins.has(origin)) {
+      res.status(403).json({ error: 'Frontend origin is not allowed.' });
+      return;
+    }
+
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Requested-With, X-DropKeep-Pin, Authorization'
+    );
+    res.setHeader('Access-Control-Max-Age', '600');
+    res.vary('Origin');
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (req, res) => {
@@ -307,6 +357,60 @@ async function startServer() {
     } catch (err) {
       console.error('Gemini gateway error:', err);
       res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error' });
+    }
+  });
+
+  // External capture endpoint for browser extensions, bookmarklets and voice clients.
+  // It is protected by the same PIN/session and same-origin checks as the local bridge.
+  app.post('/api/capture', rateLimitMiddleware, bridgeCsrfMiddleware, verifyPinMiddleware, (req, res) => {
+    if (!process.env.DROPKEEP_ACCESS_PIN?.trim()) {
+      res.status(503).json({ error: 'Configure DROPKEEP_ACCESS_PIN before enabling external capture.' });
+      return;
+    }
+    try {
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 300) : '';
+      const text = typeof req.body?.text === 'string' ? req.body.text.slice(0, 100_000) : '';
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      let safeUrl = '';
+      if (rawUrl) {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          res.status(400).json({ error: 'Only HTTP and HTTPS URLs can be captured.' });
+          return;
+        }
+        safeUrl = parsed.toString();
+      }
+      if (!title && !text.trim() && !safeUrl) {
+        res.status(400).json({ error: 'Provide a title, text or URL to capture.' });
+        return;
+      }
+      if (!fs.existsSync(BRIDGE_DIR)) fs.mkdirSync(BRIDGE_DIR, { recursive: true });
+      let workspace: { folders: unknown[]; notes: Array<Record<string, unknown>>; purgedNoteIds: Record<string, number> } = {
+        folders: [], notes: [], purgedNoteIds: {},
+      };
+      if (fs.existsSync(BRIDGE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(BRIDGE_FILE, 'utf8')) as Record<string, unknown>;
+        workspace = {
+          folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+          notes: Array.isArray(parsed.notes) ? parsed.notes as Array<Record<string, unknown>> : [],
+          purgedNoteIds: parsed.purgedNoteIds && typeof parsed.purgedNoteIds === 'object' ? parsed.purgedNoteIds as Record<string, number> : {},
+        };
+      }
+      const now = Date.now();
+      const content = [text.trim(), safeUrl].filter(Boolean).join('\n');
+      const note = {
+        id: 'capture-' + crypto.randomUUID(), title: title || safeUrl || 'Quick capture', content,
+        folder: 'Inbox', tags: [], color: 'default', isPinned: false, isArchived: false,
+        isLocked: false, isLocalOnly: false, attachments: [], relatedNoteIds: [], history: [],
+        dueAt: null, createdAt: now, updatedAt: now, deletedAt: null,
+      };
+      workspace.notes.unshift(note);
+      selfWriteIgnoreUntil = Date.now() + 800;
+      fs.writeFileSync(BRIDGE_FILE, JSON.stringify({ app: 'DropKeep', version: 2, exportedAt: new Date().toISOString(), ...workspace }, null, 2), 'utf8');
+      broadcastBridgeEvent('workspace-updated', { exportedAt: new Date().toISOString(), count: workspace.notes.length, source: 'external-capture' });
+      res.status(201).json({ ok: true, id: note.id, title: note.title });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Capture failed.' });
     }
   });
 

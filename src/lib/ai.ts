@@ -13,6 +13,7 @@ import { normalizeFolderPath } from './folders';
 import { computeTextHash } from './heuristics';
 import { parseGeminiError, parseRetryAfterSeconds } from './geminiResilience';
 import { saveBackfillCheckpoint } from './storage';
+import { apiUrl, isGitHubPagesWithoutApi } from './apiBase';
 
 export class GeminiClientError extends Error {
   status: number;
@@ -99,13 +100,20 @@ async function fetchAiJson<T>(
 ): Promise<T> {
   const { maxRetries = 2, baseDelayMs = 850, fallbackMsg, signal } = options;
 
+  if (isGitHubPagesWithoutApi()) {
+    throw new GeminiClientError(
+      'AI features need a separately hosted DropKeep API. Local notes, offline storage and Google Drive sync remain available on GitHub Pages.',
+      { status: 503, code: 'API_NOT_CONFIGURED', retryable: false }
+    );
+  }
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) {
       throw new GeminiClientError('Request cancelled.', { status: 499, code: 'ABORTED', retryable: false });
     }
 
     try {
-      const res = await fetch(url, { ...init, signal });
+      const res = await fetch(url, { ...init, signal, credentials: 'include' });
       if (res.ok) {
         return (await res.json()) as T;
       }
@@ -155,8 +163,9 @@ export function l2Normalize(vec: number[]): number[] {
 }
 
 export async function establishPinSession(pin: string): Promise<boolean> {
-  const res = await fetch('/api/auth/session', {
+  const res = await fetch(apiUrl('/api/auth/session'), {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       'X-Requested-With': 'DropKeep',
@@ -167,8 +176,9 @@ export async function establishPinSession(pin: string): Promise<boolean> {
 }
 
 export async function clearPinSession(): Promise<void> {
-  await fetch('/api/auth/session', {
+  await fetch(apiUrl('/api/auth/session'), {
     method: 'DELETE',
+    credentials: 'include',
     headers: { 'X-Requested-With': 'DropKeep' },
   }).catch(() => undefined);
 }
@@ -202,7 +212,7 @@ export async function formatLivingNote(params: {
       undefined);
 
   const raw = await fetchAiJson<FormatNoteResult>(
-    '/api/gemini/format',
+    apiUrl('/api/gemini/format'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),
@@ -287,7 +297,7 @@ export async function cleanNotesWorkspaceChunked(params: {
         suggestedAdditions?: unknown;
       }>;
     }>(
-      '/api/gemini/clean-all',
+      apiUrl('/api/gemini/clean-all'),
       {
         method: 'POST',
         headers: buildHeaders(proxyPin),
@@ -387,7 +397,7 @@ export async function planSmartOrganization(params: {
       reason: string;
     }>;
   }>(
-    '/api/gemini/organize',
+    apiUrl('/api/gemini/organize'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),
@@ -445,7 +455,7 @@ export async function classifyNoteFolder(params: {
 }): Promise<ClassifyFolderResult> {
   const { title, content, tags, existingFolders, proxyPin } = params;
   return fetchAiJson<ClassifyFolderResult>(
-    '/api/gemini/classify-folder',
+    apiUrl('/api/gemini/classify-folder'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),
@@ -488,7 +498,7 @@ export async function extractAttachmentContent(params: {
 
   try {
     return await fetchAiJson<AttachmentExtractionResult>(
-      '/api/gemini/extract-attachment',
+      apiUrl('/api/gemini/extract-attachment'),
       {
         method: 'POST',
         headers: buildHeaders(proxyPin),
@@ -537,7 +547,7 @@ export async function transcribeAudioMemo(params: {
   const base64Data = btoa(bin);
 
   return fetchAiJson<AudioTranscriptionResult>(
-    '/api/gemini/transcribe-audio',
+    apiUrl('/api/gemini/transcribe-audio'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),
@@ -557,7 +567,7 @@ export async function generateEmbedding(
   signal?: AbortSignal
 ): Promise<number[]> {
   const data = await fetchAiJson<{ embedding: number[] }>(
-    '/api/gemini/embed',
+    apiUrl('/api/gemini/embed'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),
@@ -576,7 +586,7 @@ export async function generateEmbeddingsBatch(
   const data = await fetchAiJson<{
     embeddings: Array<{ id: string; embedding: number[] }>;
   }>(
-    '/api/gemini/embed-batch',
+    apiUrl('/api/gemini/embed-batch'),
     {
       method: 'POST',
       headers: buildHeaders(proxyPin),

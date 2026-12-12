@@ -1,9 +1,9 @@
 import JSZip from 'jszip';
-import type { Attachment, Note, NoteColor } from '../types/note';
+import type { AppSettings, Attachment, FolderItem, Note, NoteColor } from '../types/note';
 import { computeTextHash } from './heuristics';
 import { normalizeFolderPath } from './folders';
 import { saveAttachmentBlob } from './storage';
-import { validateAndSanitizeNote } from './schemaMigration';
+import { validateAndSanitizeNote, validateFolderItem } from './schemaMigration';
 import { importGoogleTakeoutFiles } from './takeoutImporter';
 import { parseMarkdownNote } from './parsers/markdownParser';
 import { parseCsvNotes } from './parsers/csvParser';
@@ -28,6 +28,11 @@ export interface UnifiedImportSummary {
   skippedTrashed: number;
   importedAttachments: number;
   newFolders: string[];
+  workspaceRestore?: {
+    folderRecords: FolderItem[];
+    purgedNoteIds: Record<string, number>;
+    settings: Partial<AppSettings>;
+  };
 }
 
 export interface ImportPreviewSummary {
@@ -112,6 +117,7 @@ async function importNotesFromAnyAppInternal(
   let skippedTrashed = 0;
   let importedAttachments = 0;
   const detectedFormats = new Set<string>();
+  let workspaceRestore: UnifiedImportSummary['workspaceRestore'];
 
   const keepBatch: File[] = [];
 
@@ -281,12 +287,112 @@ async function importNotesFromAnyAppInternal(
       const dropkeepJsonEntry = entries.find((e) => e.name.toLowerCase() === 'dropkeep-workspace.json');
       if (dropkeepJsonEntry && sourceHint !== 'keep') {
         detectedFormats.add('DropKeep Workspace (.zip)');
-        const snapshot = JSON.parse(await dropkeepJsonEntry.async('string')) as { notes?: unknown[]; folders?: string[] };
+        const snapshot = JSON.parse(await dropkeepJsonEntry.async('string')) as {
+          kind?: string;
+          version?: number;
+          notes?: unknown[];
+          folders?: string[];
+          folderRecords?: unknown[];
+          purgedNoteIds?: Record<string, unknown>;
+          settings?: Record<string, unknown>;
+        };
+        const isFullBackup = snapshot.kind === 'full-backup' && (snapshot.version || 0) >= 3;
+
+        if (isFullBackup && !dryRun) {
+          const folderRecords = (Array.isArray(snapshot.folderRecords) ? snapshot.folderRecords : [])
+            .map((raw) => validateFolderItem(raw))
+            .filter((result): result is { ok: true; folder: FolderItem } => result.ok)
+            .map((result) => result.folder);
+          const purgedNoteIds: Record<string, number> = {};
+          for (const [id, timestamp] of Object.entries(snapshot.purgedNoteIds || {})) {
+            if (typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0) {
+              purgedNoteIds[id] = timestamp;
+            }
+          }
+
+          const sourceSettings = snapshot.settings || {};
+          const restoredSettings: Partial<AppSettings> = {};
+          const boolKeys: Array<keyof AppSettings> = ['autoRunFormatOnAppend', 'autoSortOnCapture'];
+          for (const key of boolKeys) {
+            if (typeof sourceSettings[key] === 'boolean') {
+              (restoredSettings as Record<string, unknown>)[key] = sourceSettings[key];
+            }
+          }
+          const stringKeys: Array<keyof AppSettings> = [
+            'customGisClientId', 'vaultSalt',
+          ];
+          for (const key of stringKeys) {
+            const value = sourceSettings[key];
+            if (typeof value === 'string' && value.length <= 4096) {
+              (restoredSettings as Record<string, unknown>)[key] = value;
+            }
+          }
+          if (['alpha', 'count', 'recent'].includes(String(sourceSettings.folderSort))) {
+            restoredSettings.folderSort = sourceSettings.folderSort as AppSettings['folderSort'];
+          }
+          if (['updated', 'created', 'title', 'folder'].includes(String(sourceSettings.noteSort))) {
+            restoredSettings.noteSort = sourceSettings.noteSort as AppSettings['noteSort'];
+          }
+          if (['grid', 'list'].includes(String(sourceSettings.viewMode))) {
+            restoredSettings.viewMode = sourceSettings.viewMode as AppSettings['viewMode'];
+          }
+          if (['light', 'dark', 'system'].includes(String(sourceSettings.theme))) {
+            restoredSettings.theme = sourceSettings.theme as AppSettings['theme'];
+          }
+          if ([0, 5, 15, 60].includes(Number(sourceSettings.autoLockMinutes))) {
+            restoredSettings.autoLockMinutes = Number(sourceSettings.autoLockMinutes) as AppSettings['autoLockMinutes'];
+          }
+          if ([0, 7, 30, 90].includes(Number(sourceSettings.trashRetentionDays))) {
+            restoredSettings.trashRetentionDays = Number(sourceSettings.trashRetentionDays) as AppSettings['trashRetentionDays'];
+          }
+          if (['compact', 'default', 'large'].includes(String(sourceSettings.readerFontScale))) {
+            restoredSettings.readerFontScale = sourceSettings.readerFontScale as AppSettings['readerFontScale'];
+          }
+          if (['comfortable', 'wide'].includes(String(sourceSettings.readerMeasure))) {
+            restoredSettings.readerMeasure = sourceSettings.readerMeasure as AppSettings['readerMeasure'];
+          }
+          const verifier = sourceSettings.vaultVerifier as AppSettings['vaultVerifier'];
+          if (
+            verifier && verifier.version === 1 &&
+            typeof verifier.iv === 'string' && verifier.iv.length <= 128 &&
+            typeof verifier.salt === 'string' && verifier.salt.length <= 128 &&
+            typeof verifier.ciphertext === 'string' && verifier.ciphertext.length <= 4096
+          ) {
+            restoredSettings.vaultVerifier = verifier;
+          }
+          if (Array.isArray(sourceSettings.savedViews)) {
+            restoredSettings.savedViews = sourceSettings.savedViews.slice(0, 100).flatMap((raw) => {
+              if (!raw || typeof raw !== 'object') return [];
+              const view = raw as Record<string, unknown>;
+              if (
+                typeof view.id !== 'string' || typeof view.name !== 'string' ||
+                typeof view.query !== 'string' || typeof view.createdAt !== 'number'
+              ) return [];
+              const filterType = ['all', 'upcoming', 'folder', 'tag', 'archived', 'trash'].includes(String(view.filterType))
+                ? (view.filterType as 'all' | 'upcoming' | 'folder' | 'tag' | 'archived' | 'trash')
+                : undefined;
+              const typeFilter = ['all', 'checklists', 'locked', 'attachments'].includes(String(view.typeFilter))
+                ? (view.typeFilter as 'all' | 'checklists' | 'locked' | 'attachments')
+                : undefined;
+              return [{
+                id: view.id.slice(0, 160),
+                name: view.name.slice(0, 120),
+                query: view.query.slice(0, 1000),
+                ...(filterType ? { filterType } : {}),
+                ...(typeof view.filterValue === 'string' ? { filterValue: view.filterValue.slice(0, 500) } : {}),
+                ...(typeFilter ? { typeFilter } : {}),
+                createdAt: view.createdAt,
+              }];
+            });
+          }
+          workspaceRestore = { folderRecords, purgedNoteIds, settings: restoredSettings };
+        }
+
         for (const rawItem of snapshot.notes || []) {
           const check = validateAndSanitizeNote(rawItem);
           if (!check.ok) continue;
           const n = check.note;
-          if (n.deletedAt) {
+          if (n.deletedAt && !isFullBackup) {
             skippedTrashed += 1;
             continue;
           }
@@ -316,10 +422,10 @@ async function importNotesFromAnyAppInternal(
                 createdAt: att.createdAt,
                 dryRun,
               });
-              restoredAttachments.push({ ...att, localBlobKey: stored.localBlobKey });
+              restoredAttachments.push({ ...att, localBlobKey: stored.localBlobKey, driveFileId: undefined });
               importedAttachments += 1;
             } else {
-              restoredAttachments.push(att);
+              restoredAttachments.push({ ...att, localBlobKey: undefined, driveFileId: undefined });
             }
           }
 
@@ -424,5 +530,6 @@ async function importNotesFromAnyAppInternal(
     skippedTrashed,
     importedAttachments,
     newFolders: Array.from(newFolders),
+    ...(workspaceRestore ? { workspaceRestore } : {}),
   };
 }

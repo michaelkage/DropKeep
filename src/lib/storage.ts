@@ -14,6 +14,101 @@ import type {
 } from '../types/note';
 import { validateAndSanitizeNote, validateFolderItem } from './schemaMigration';
 
+export const LOCAL_STORAGE_PROFILE_ID = 'local';
+export const ACTIVE_STORAGE_PROFILE_STORAGE_KEY = 'dropkeep-active-storage-profile-v1';
+const ACTIVE_STORAGE_PROFILE_KEY = ACTIVE_STORAGE_PROFILE_STORAGE_KEY;
+const STORAGE_PROFILE_PREFIX = 'dk:profile:';
+
+function readInitialStorageProfile(): string {
+  try {
+    const stored = typeof localStorage !== 'undefined'
+      ? localStorage.getItem(ACTIVE_STORAGE_PROFILE_KEY)
+      : null;
+    return stored && stored !== LOCAL_STORAGE_PROFILE_ID && isValidStorageProfileId(stored)
+      ? stored
+      : LOCAL_STORAGE_PROFILE_ID;
+  } catch {
+    return LOCAL_STORAGE_PROFILE_ID;
+  }
+}
+
+function isValidStorageProfileId(profileId: string): boolean {
+  return typeof profileId === 'string' &&
+    profileId.length > 0 &&
+    profileId.length <= 256 &&
+    !/[\u0000-\u001f\u007f]/.test(profileId);
+}
+
+let activeStorageProfileId = readInitialStorageProfile();
+
+/**
+ * Provider identities are scoped by immutable subject IDs, never email addresses.
+ * This value is safe to use as a local storage namespace, not as an authorization token.
+ */
+export function createStorageProfileId(provider: 'supabase' | 'neon', subject: string): string {
+  const normalizedSubject = subject.trim();
+  if (!normalizedSubject || normalizedSubject.length > 220) {
+    throw new Error('A valid provider subject is required for an account storage profile.');
+  }
+  return `${provider}:${normalizedSubject}`;
+}
+
+export function getActiveStorageProfile(): string {
+  return activeStorageProfileId;
+}
+
+export function getStorageKeyForProfile(profileId: string, key: string): string {
+  if (!isValidStorageProfileId(profileId)) {
+    throw new Error('Invalid storage profile ID.');
+  }
+  return profileId === LOCAL_STORAGE_PROFILE_ID
+    ? key
+    : `${STORAGE_PROFILE_PREFIX}${encodeURIComponent(profileId)}:${key}`;
+}
+
+/**
+ * Switches the namespace used by subsequent storage operations.
+ * Callers must flush the current workspace before switching profiles.
+ * The local profile intentionally keeps the original v1/v2 keys untouched.
+ */
+export function setActiveStorageProfile(profileId: string): void {
+  if (!isValidStorageProfileId(profileId)) {
+    throw new Error('Invalid storage profile ID.');
+  }
+  if (activeStorageProfileId === profileId) return;
+
+  activeStorageProfileId = profileId;
+  metaDigestCache.clear();
+  historyDigestCache.clear();
+  embedDigestCache.clear();
+  lazyUnloadedHistoryIds.clear();
+  knownIdsCache = null;
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACTIVE_STORAGE_PROFILE_KEY, profileId);
+    }
+  } catch {
+    // The in-memory profile still works for this tab when browser storage is restricted.
+  }
+}
+
+function scopedStorageKey(key: string): string {
+  return getStorageKeyForProfile(activeStorageProfileId, key);
+}
+
+async function storageGet<T>(key: string): Promise<T | undefined> {
+  return get<T>(scopedStorageKey(key));
+}
+
+async function storageSet<T>(key: string, value: T): Promise<void> {
+  await set(scopedStorageKey(key), value);
+}
+
+async function storageDel(key: string): Promise<void> {
+  await del(scopedStorageKey(key));
+}
+
 // Legacy v1 keys (migrated automatically to partitioned v2 stores)
 const LEGACY_NOTES_KEY = 'dropkeep-notes-v1';
 const LEGACY_FOLDERS_KEY = 'dropkeep-folders-v1';
@@ -58,7 +153,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customGisClientId: '',
   theme: 'system',
   autoLockMinutes: 15,
-  trashRetentionDays: 30,
+  trashRetentionDays: 7,
   savedViews: [],
   readerFontScale: 'default',
   readerMeasure: 'comfortable',
@@ -92,7 +187,7 @@ async function writeNotePartitions(note: Note): Promise<void> {
 
   const metaJson = JSON.stringify(meta);
   if (metaDigestCache.get(note.id) !== metaJson) {
-    await set(`${NOTE_META_PREFIX}${note.id}`, meta);
+    await storageSet(`${NOTE_META_PREFIX}${note.id}`, meta);
     metaDigestCache.set(note.id, metaJson);
   }
 
@@ -100,10 +195,10 @@ async function writeNotePartitions(note: Note): Promise<void> {
   if (!(lazyUnloadedHistoryIds.has(note.id) && history.length === 0)) {
     if (historyDigestCache.get(note.id) !== histDigest) {
       if (history.length > 0) {
-        await set(`${NOTE_HISTORY_PREFIX}${note.id}`, history);
+        await storageSet(`${NOTE_HISTORY_PREFIX}${note.id}`, history);
         lazyUnloadedHistoryIds.delete(note.id);
       } else {
-        await del(`${NOTE_HISTORY_PREFIX}${note.id}`);
+        await storageDel(`${NOTE_HISTORY_PREFIX}${note.id}`);
       }
       historyDigestCache.set(note.id, histDigest);
     }
@@ -112,9 +207,9 @@ async function writeNotePartitions(note: Note): Promise<void> {
   const embedDigest = embed ? `${embed.hash || ''}:${embed.embedding?.length || 0}` : 'none';
   if (embedDigestCache.get(note.id) !== embedDigest) {
     if (embed) {
-      await set(`${NOTE_EMBED_PREFIX}${note.id}`, embed);
+      await storageSet(`${NOTE_EMBED_PREFIX}${note.id}`, embed);
     } else {
-      await del(`${NOTE_EMBED_PREFIX}${note.id}`);
+      await storageDel(`${NOTE_EMBED_PREFIX}${note.id}`);
     }
     embedDigestCache.set(note.id, embedDigest);
   }
@@ -126,14 +221,14 @@ export async function deleteNotePartitions(noteId: string): Promise<void> {
   embedDigestCache.delete(noteId);
   lazyUnloadedHistoryIds.delete(noteId);
   await Promise.all([
-    del(`${NOTE_META_PREFIX}${noteId}`),
-    del(`${NOTE_HISTORY_PREFIX}${noteId}`),
-    del(`${NOTE_EMBED_PREFIX}${noteId}`),
+    storageDel(`${NOTE_META_PREFIX}${noteId}`),
+    storageDel(`${NOTE_HISTORY_PREFIX}${noteId}`),
+    storageDel(`${NOTE_EMBED_PREFIX}${noteId}`),
   ]);
 }
 
 export async function loadNoteHistory(noteId: string): Promise<NoteVersion[]> {
-  const stored = await get<NoteVersion[]>(`${NOTE_HISTORY_PREFIX}${noteId}`);
+  const stored = await storageGet<NoteVersion[]>(`${NOTE_HISTORY_PREFIX}${noteId}`);
   const normalized = Array.isArray(stored) ? stored : [];
   lazyUnloadedHistoryIds.delete(noteId);
   historyDigestCache.set(
@@ -144,17 +239,17 @@ export async function loadNoteHistory(noteId: string): Promise<NoteVersion[]> {
 }
 
 export async function loadQuarantinedRecords(): Promise<QuarantinedRecord[]> {
-  const stored = await get<QuarantinedRecord[]>(QUARANTINE_KEY);
+  const stored = await storageGet<QuarantinedRecord[]>(QUARANTINE_KEY);
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveQuarantinedRecords(records: QuarantinedRecord[]): Promise<void> {
-  await set(QUARANTINE_KEY, records.slice(0, 100));
+  await storageSet(QUARANTINE_KEY, records.slice(0, 100));
 }
 
 export async function loadNotes(options?: { lazyHistory?: boolean }): Promise<Note[]> {
   const lazyHistory = Boolean(options?.lazyHistory);
-  const indexedIds = await get<string[]>(NOTE_IDS_KEY);
+  const indexedIds = await storageGet<string[]>(NOTE_IDS_KEY);
   if (Array.isArray(indexedIds)) {
     knownIdsCache = indexedIds;
     const quarantineAdditions: QuarantinedRecord[] = [];
@@ -214,7 +309,7 @@ export async function loadNotes(options?: { lazyHistory?: boolean }): Promise<No
   }
 
   // Migrate legacy monolithic dropkeep-notes-v1 store cleanly into partitioned keys
-  const legacy = await get<unknown[]>(LEGACY_NOTES_KEY);
+  const legacy = await storageGet<unknown[]>(LEGACY_NOTES_KEY);
   if (Array.isArray(legacy) && legacy.length > 0) {
     const cleanLegacy: Note[] = [];
     const quarantineAdditions: QuarantinedRecord[] = [];
@@ -236,11 +331,11 @@ export async function loadNotes(options?: { lazyHistory?: boolean }): Promise<No
       await saveQuarantinedRecords([...quarantineAdditions, ...existingQ]);
     }
     await saveNotes(cleanLegacy);
-    await del(LEGACY_NOTES_KEY);
+    await storageDel(LEGACY_NOTES_KEY);
     return cleanLegacy;
   }
 
-  await set(NOTE_IDS_KEY, []);
+  await storageSet(NOTE_IDS_KEY, []);
   knownIdsCache = [];
   return [];
 }
@@ -248,7 +343,7 @@ export async function loadNotes(options?: { lazyHistory?: boolean }): Promise<No
 export async function saveNotes(notes: Note[]): Promise<void> {
   const nextIds = notes.map((n) => n.id);
   const nextSet = new Set(nextIds);
-  const prevIds = knownIdsCache ?? (await get<string[]>(NOTE_IDS_KEY)) ?? [];
+  const prevIds = knownIdsCache ?? (await storageGet<string[]>(NOTE_IDS_KEY)) ?? [];
 
   const removedIds = prevIds.filter((id) => !nextSet.has(id));
   await Promise.all([
@@ -259,13 +354,13 @@ export async function saveNotes(notes: Note[]): Promise<void> {
   const idsChanged =
     prevIds.length !== nextIds.length || prevIds.some((id, idx) => id !== nextIds[idx]);
   if (idsChanged || knownIdsCache === null) {
-    await set(NOTE_IDS_KEY, nextIds);
+    await storageSet(NOTE_IDS_KEY, nextIds);
   }
   knownIdsCache = nextIds;
 }
 
 export async function loadFolders(): Promise<FolderItem[]> {
-  const stored = await get<unknown[]>(FOLDERS_KEY);
+  const stored = await storageGet<unknown[]>(FOLDERS_KEY);
   if (Array.isArray(stored) && stored.length > 0) {
     const valid: FolderItem[] = [];
     for (const item of stored) {
@@ -274,7 +369,7 @@ export async function loadFolders(): Promise<FolderItem[]> {
     }
     if (valid.length > 0) return valid;
   }
-  const legacy = await get<unknown[]>(LEGACY_FOLDERS_KEY);
+  const legacy = await storageGet<unknown[]>(LEGACY_FOLDERS_KEY);
   if (Array.isArray(legacy) && legacy.length > 0) {
     const valid: FolderItem[] = [];
     for (const item of legacy) {
@@ -282,40 +377,43 @@ export async function loadFolders(): Promise<FolderItem[]> {
       if (res.ok) valid.push(res.folder);
     }
     const resolved = valid.length > 0 ? valid : DEFAULT_FOLDERS;
-    await set(FOLDERS_KEY, resolved);
-    await del(LEGACY_FOLDERS_KEY);
+    await storageSet(FOLDERS_KEY, resolved);
+    await storageDel(LEGACY_FOLDERS_KEY);
     return resolved;
   }
-  await set(FOLDERS_KEY, DEFAULT_FOLDERS);
+  await storageSet(FOLDERS_KEY, DEFAULT_FOLDERS);
   return DEFAULT_FOLDERS;
 }
 
 export async function saveFolders(folders: FolderItem[]): Promise<void> {
-  await set(FOLDERS_KEY, folders);
+  await storageSet(FOLDERS_KEY, folders);
 }
 
 export async function loadSettings(): Promise<AppSettings> {
-  const stored = await get<Partial<AppSettings>>(SETTINGS_KEY);
+  const stored = await storageGet<Partial<AppSettings>>(SETTINGS_KEY);
   return { ...DEFAULT_SETTINGS, ...(stored || {}) };
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  await set(SETTINGS_KEY, settings);
+  await storageSet(SETTINGS_KEY, settings);
 }
 
 export async function saveAttachmentBlob(key: string, blob: Blob): Promise<void> {
-  await set(`${BLOB_PREFIX}${key}`, blob);
+  await storageSet(`${BLOB_PREFIX}${key}`, blob);
 }
 
 export async function getAttachmentBlob(key: string): Promise<Blob | undefined> {
-  return await get<Blob>(`${BLOB_PREFIX}${key}`);
+  return await storageGet<Blob>(`${BLOB_PREFIX}${key}`);
 }
 
 export async function deleteAttachmentBlob(key: string): Promise<void> {
-  await del(`${BLOB_PREFIX}${key}`);
+  await storageDel(`${BLOB_PREFIX}${key}`);
 }
 
 export async function consumePendingShareTarget(): Promise<ShareTargetPayload | null> {
+  // The service worker writes this device-global handoff key without access to
+  // the active account profile. Consume it globally, then create the note in
+  // whichever profile is active in the foreground app.
   const payload = await get<ShareTargetPayload>(SHARE_TARGET_KEY);
   if (!payload) return null;
   await del(SHARE_TARGET_KEY);
@@ -323,52 +421,52 @@ export async function consumePendingShareTarget(): Promise<ShareTargetPayload | 
 }
 
 export async function loadPurgedIds(): Promise<Record<string, number>> {
-  const stored = await get<Record<string, number>>(PURGED_IDS_KEY);
+  const stored = await storageGet<Record<string, number>>(PURGED_IDS_KEY);
   return stored && typeof stored === 'object' ? stored : {};
 }
 
 export async function savePurgedIds(map: Record<string, number>): Promise<void> {
-  await set(PURGED_IDS_KEY, map);
+  await storageSet(PURGED_IDS_KEY, map);
 }
 
 export async function loadSyncOutbox(): Promise<SyncOutboxItem[]> {
-  const stored = await get<SyncOutboxItem[]>(OUTBOX_KEY);
+  const stored = await storageGet<SyncOutboxItem[]>(OUTBOX_KEY);
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveSyncOutbox(items: SyncOutboxItem[]): Promise<void> {
-  await set(OUTBOX_KEY, items);
+  await storageSet(OUTBOX_KEY, items);
 }
 
 export async function loadSyncConflicts(): Promise<SyncConflictRecord[]> {
-  const stored = await get<SyncConflictRecord[]>(CONFLICTS_KEY);
+  const stored = await storageGet<SyncConflictRecord[]>(CONFLICTS_KEY);
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveSyncConflicts(items: SyncConflictRecord[]): Promise<void> {
-  await set(CONFLICTS_KEY, items.slice(0, 50));
+  await storageSet(CONFLICTS_KEY, items.slice(0, 50));
 }
 
 export async function loadBackfillCheckpoint(): Promise<BackfillCheckpoint | null> {
-  const stored = await get<BackfillCheckpoint>(BACKFILL_CHECKPOINT_KEY);
+  const stored = await storageGet<BackfillCheckpoint>(BACKFILL_CHECKPOINT_KEY);
   return stored && typeof stored === 'object' ? stored : null;
 }
 
 export async function saveBackfillCheckpoint(checkpoint: BackfillCheckpoint | null): Promise<void> {
   if (!checkpoint) {
-    await del(BACKFILL_CHECKPOINT_KEY);
+    await storageDel(BACKFILL_CHECKPOINT_KEY);
   } else {
-    await set(BACKFILL_CHECKPOINT_KEY, checkpoint);
+    await storageSet(BACKFILL_CHECKPOINT_KEY, checkpoint);
   }
 }
 
 export async function loadOfflineAiQueue(): Promise<OfflineAiTask[]> {
-  const stored = await get<OfflineAiTask[]>(OFFLINE_AI_QUEUE_KEY);
+  const stored = await storageGet<OfflineAiTask[]>(OFFLINE_AI_QUEUE_KEY);
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveOfflineAiQueue(tasks: OfflineAiTask[]): Promise<void> {
-  await set(OFFLINE_AI_QUEUE_KEY, tasks.slice(0, 200));
+  await storageSet(OFFLINE_AI_QUEUE_KEY, tasks.slice(0, 200));
 }
 
 export async function getStorageDiagnostics(
@@ -398,9 +496,10 @@ export async function getStorageDiagnostics(
   let blobKeys: string[] = [];
   try {
     const allKeys = await keys();
+    const activeBlobPrefix = scopedStorageKey(BLOB_PREFIX);
     blobKeys = allKeys
-      .filter((k): k is string => typeof k === 'string' && k.startsWith(BLOB_PREFIX))
-      .map((k) => k.slice(BLOB_PREFIX.length));
+      .filter((k): k is string => typeof k === 'string' && k.startsWith(activeBlobPrefix))
+      .map((k) => k.slice(activeBlobPrefix.length));
   } catch {
     blobKeys = [];
   }

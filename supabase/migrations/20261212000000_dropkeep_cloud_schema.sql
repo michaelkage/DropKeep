@@ -2,7 +2,6 @@
 -- Apply through the Supabase SQL editor or Supabase CLI migrations.
 -- The browser must use only the project's publishable key; never service_role.
 
-create extension if not exists pgcrypto;
 create schema if not exists private;
 revoke all on schema private from public, anon;
 grant usage on schema private to authenticated;
@@ -54,13 +53,14 @@ create table if not exists public.dropkeep_attachments (
   workspace_id uuid not null references public.dropkeep_workspaces(id) on delete cascade,
   attachment_id text not null check (char_length(attachment_id) between 1 and 256),
   object_key text not null,
-  content_type text not null,
+  content_type text not null check (char_length(content_type) between 1 and 255),
   size_bytes bigint not null check (size_bytes >= 0),
   etag text,
   uploaded_by uuid not null default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
   primary key (workspace_id, attachment_id),
-  unique (workspace_id, object_key)
+  unique (workspace_id, object_key),
+  check (object_key = workspace_id::text || '/' || attachment_id)
 );
 
 create index if not exists dropkeep_mutations_workspace_accepted_idx
@@ -141,6 +141,28 @@ create trigger dropkeep_workspace_owner_membership
 after insert on public.dropkeep_workspaces
 for each row execute function private.dropkeep_add_workspace_owner();
 
+-- Record identity is immutable; a row cannot be moved between workspaces by UPDATE.
+create or replace function private.dropkeep_prevent_record_identity_change()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $
+begin
+  if new.workspace_id <> old.workspace_id
+    or new.record_kind <> old.record_kind
+    or new.record_id <> old.record_id
+  then
+    raise exception 'cloud record identity is immutable' using errcode = '22023';
+  end if;
+  return new;
+end;
+$;
+
+drop trigger if exists dropkeep_record_identity_immutable on public.dropkeep_records;
+create trigger dropkeep_record_identity_immutable
+before update on public.dropkeep_records
+for each row execute function private.dropkeep_prevent_record_identity_change();
+
 -- A storage object path is <workspace UUID>/<attachment ID>.
 create or replace function private.dropkeep_storage_can_read(object_name text)
 returns boolean
@@ -197,11 +219,6 @@ create policy dropkeep_workspaces_update
   using (private.dropkeep_is_workspace_owner(id))
   with check (owner_id = auth.uid());
 
-drop policy if exists dropkeep_workspaces_delete on public.dropkeep_workspaces;
-create policy dropkeep_workspaces_delete
-  on public.dropkeep_workspaces for delete to authenticated
-  using (private.dropkeep_is_workspace_owner(id));
-
 drop policy if exists dropkeep_members_select on public.dropkeep_workspace_members;
 create policy dropkeep_members_select
   on public.dropkeep_workspace_members for select to authenticated
@@ -241,12 +258,6 @@ create policy dropkeep_attachments_insert
   on public.dropkeep_attachments for insert to authenticated
   with check (private.dropkeep_can_edit_workspace(workspace_id));
 
-drop policy if exists dropkeep_attachments_update on public.dropkeep_attachments;
-create policy dropkeep_attachments_update
-  on public.dropkeep_attachments for update to authenticated
-  using (private.dropkeep_can_edit_workspace(workspace_id))
-  with check (private.dropkeep_can_edit_workspace(workspace_id));
-
 drop policy if exists dropkeep_attachments_delete on public.dropkeep_attachments;
 create policy dropkeep_attachments_delete
   on public.dropkeep_attachments for delete to authenticated
@@ -273,6 +284,7 @@ declare
   inserted_operation_id uuid;
   accepted_ids jsonb := '[]'::jsonb;
   mutation_time timestamptz;
+  record_deleted_at timestamptz;
 begin
   if jsonb_typeof(mutations) <> 'array' then
     raise exception 'mutations must be a JSON array' using errcode = '22023';
@@ -333,6 +345,10 @@ begin
     end if;
 
     mutation_time := clock_timestamp();
+    record_deleted_at := null;
+    if jsonb_typeof(item->'payload'->'deletedAt') = 'number' then
+      record_deleted_at := to_timestamp((item->'payload'->>'deletedAt')::double precision / 1000.0);
+    end if;
 
     if operation_value = 'delete' then
       insert into public.dropkeep_records (
@@ -375,14 +391,14 @@ begin
       )
       values (
         target_workspace_id, entity_kind_value, entity_id_value,
-        item->'payload', 1, mutation_time, null, auth.uid(), auth.uid()
+        item->'payload', 1, mutation_time, record_deleted_at, auth.uid(), auth.uid()
       )
       on conflict (workspace_id, record_kind, record_id)
       do update set
         payload = excluded.payload,
         version = dropkeep_records.version + 1,
         updated_at = excluded.updated_at,
-        deleted_at = null,
+        deleted_at = excluded.deleted_at,
         updated_by = auth.uid();
     end if;
 
@@ -404,11 +420,11 @@ revoke all on public.dropkeep_records from anon, public;
 revoke all on public.dropkeep_mutations from anon, public;
 revoke all on public.dropkeep_attachments from anon, public;
 
-grant select, insert, update, delete on public.dropkeep_workspaces to authenticated;
+grant select, insert, update on public.dropkeep_workspaces to authenticated;
 grant select on public.dropkeep_workspace_members to authenticated;
 grant select, insert, update on public.dropkeep_records to authenticated;
 grant insert on public.dropkeep_mutations to authenticated;
-grant select, insert, update, delete on public.dropkeep_attachments to authenticated;
+grant select, insert, delete on public.dropkeep_attachments to authenticated;
 
 revoke all on function private.dropkeep_is_workspace_member(uuid) from public, anon;
 revoke all on function private.dropkeep_can_edit_workspace(uuid) from public, anon;

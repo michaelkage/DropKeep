@@ -183,17 +183,17 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
       await this.ensureFreshSession(signal);
       return this.session ? this.toPublicSession(this.session) : null;
     } catch (error) {
-      if (isAbort(error)) throw error;
-      await this.sessions.clear(activeProfile);
-      this.session = null;
-      this.profileId = null;
-      return null;
+      // A temporary network failure must never erase a valid refresh token.
+      // The caller can retry restoration when connectivity returns.
+      throw error;
     }
   }
 
   async disconnect(): Promise<void> {
-    const session = this.session;
-    const profileId = this.profileId;
+    const activeProfile = getActiveStorageProfile();
+    const profileId = this.profileId ||
+      (activeProfile.startsWith('supabase:') ? activeProfile : null);
+    const session = this.session || (profileId ? await this.sessions.load(profileId) || null : null);
     if (session) {
       try {
         await this.fetcher(`${session.config.projectUrl}/auth/v1/logout`, {
@@ -478,6 +478,7 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
       });
       return { connected: true, authenticated: true, checkedAt: this.now() };
     } catch (error) {
+      if (isAbort(error)) throw error;
       return {
         connected: false,
         authenticated: false,
@@ -554,6 +555,7 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
   private async ensureFreshSession(signal?: AbortSignal): Promise<StoredSession> {
     if (!this.session || !this.profileId) throw new Error('Connect a Supabase account first.');
     if (this.session.expiresAt > this.now() + REFRESH_SKEW_MS) return this.session;
+    const previousSubject = this.session.identity.subject;
     const response = await this.authRequest<SupabaseAuthResponse>(
       this.session.config,
       '/auth/v1/token?grant_type=refresh_token',
@@ -563,7 +565,11 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
         signal,
       }
     );
-    this.session = this.toStoredSession(this.session.config, response);
+    const refreshedSession = this.toStoredSession(this.session.config, response);
+    if (refreshedSession.identity.subject !== previousSubject) {
+      throw new Error('Supabase refresh returned a different user identity; refusing to switch account profiles.');
+    }
+    this.session = refreshedSession;
     this.profileId = createStorageProfileId('supabase', this.session.identity.subject);
     await this.sessions.save(this.profileId, this.session);
     return this.session;

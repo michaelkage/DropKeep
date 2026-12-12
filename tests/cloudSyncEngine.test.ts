@@ -163,6 +163,26 @@ describe('cloud sync engine', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it('compares composite cursors using the database record-kind then record-id order', async () => {
+    const store = createStore();
+    store.state.cursor = cursor({ updatedAt: 200, recordId: 'note-version:version-1' });
+    const provider = adapter({
+      async pullChanges() {
+        return {
+          records: [record({ id: 'note-1', updatedAt: 200 })],
+          nextCursor: cursor({ updatedAt: 200, recordId: 'note:note-1' }),
+          hasMore: false,
+        };
+      },
+    });
+    await expect(runCloudSyncCycle({
+      adapter: provider,
+      workspaceId,
+      store,
+      applyRemoteRecords: async () => {},
+    })).rejects.toThrow('non-advancing sync cursor');
+  });
+
   it('requires a progressing cursor when the provider says more pages exist', async () => {
     const provider = adapter({
       async pullChanges() {

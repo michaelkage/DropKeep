@@ -110,19 +110,28 @@ function validateMutation(mutation: CloudMutation, workspaceId: string): void {
 function normalizeState(value: unknown, workspaceId: string): CloudSyncState {
   if (!value || typeof value !== 'object') return emptyState(workspaceId);
   const candidate = value as Partial<CloudSyncState>;
-  if (candidate.workspaceId !== workspaceId) return emptyState(workspaceId);
-  const outbox = Array.isArray(candidate.outbox)
-    ? candidate.outbox.filter((entry): entry is CloudSyncOutboxEntry => {
-        if (!entry || typeof entry !== 'object' || !entry.mutation) return false;
-        try {
-          validateMutation(entry.mutation, workspaceId);
-          return Number.isInteger(entry.attempts) && entry.attempts >= 0 &&
-            isFiniteTimestamp(entry.nextAttemptAt) && typeof entry.blocked === 'boolean';
-        } catch {
-          return false;
-        }
-      })
-    : [];
+  if (candidate.workspaceId !== workspaceId) {
+    throw new Error('Stored cloud sync state belongs to a different workspace.');
+  }
+  const outbox: CloudSyncOutboxEntry[] = [];
+  if (candidate.outbox !== undefined && !Array.isArray(candidate.outbox)) {
+    throw new Error('Stored cloud sync outbox is corrupt; refusing to discard pending writes.');
+  }
+  for (const entry of candidate.outbox || []) {
+    if (!entry || typeof entry !== 'object' || !entry.mutation) {
+      throw new Error('Stored cloud sync outbox contains an invalid entry; refusing to discard pending writes.');
+    }
+    validateMutation(entry.mutation, workspaceId);
+    if (
+      !Number.isInteger(entry.attempts) ||
+      entry.attempts < 0 ||
+      !isFiniteTimestamp(entry.nextAttemptAt) ||
+      typeof entry.blocked !== 'boolean'
+    ) {
+      throw new Error('Stored cloud sync outbox metadata is corrupt; refusing to discard pending writes.');
+    }
+    outbox.push(entry);
+  }
   const cursor = candidate.cursor &&
     isFiniteTimestamp(candidate.cursor.updatedAt) &&
     typeof candidate.cursor.recordId === 'string'
@@ -220,9 +229,20 @@ export async function retryBlockedCloudMutation(
   });
 }
 
+function splitCursorRecordKey(recordKey: string): [string, string] {
+  const separator = recordKey.indexOf(':');
+  if (separator < 1 || separator === recordKey.length - 1) {
+    throw new Error('Cloud cursor recordId must use the <kind>:<record-id> format.');
+  }
+  return [recordKey.slice(0, separator), recordKey.slice(separator + 1)];
+}
+
 function compareCursors(a: CloudSyncCursor, b: CloudSyncCursor): number {
   if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
-  return a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0;
+  const [aKind, aId] = splitCursorRecordKey(a.recordId);
+  const [bKind, bId] = splitCursorRecordKey(b.recordId);
+  if (aKind !== bKind) return aKind < bKind ? -1 : 1;
+  return aId < bId ? -1 : aId > bId ? 1 : 0;
 }
 
 function validatePage(
@@ -237,9 +257,15 @@ function validatePage(
     if (
       record.workspaceId !== workspaceId ||
       !record.id ||
+      record.id.length > 512 ||
+      !['note', 'folder', 'note-version', 'tombstone'].includes(record.kind) ||
+      !record.payload ||
+      typeof record.payload !== 'object' ||
+      Array.isArray(record.payload) ||
       !isFiniteTimestamp(record.updatedAt) ||
       !Number.isInteger(record.version) ||
-      record.version < 1
+      record.version < 1 ||
+      (record.deletedAt !== null && !isFiniteTimestamp(record.deletedAt))
     ) {
       throw new Error('Cloud provider returned a malformed or cross-workspace record.');
     }
@@ -248,7 +274,11 @@ function validatePage(
     throw new Error('Cloud provider reported more records without advancing its cursor.');
   }
   if (page.nextCursor) {
-    if (!isFiniteTimestamp(page.nextCursor.updatedAt) || !page.nextCursor.recordId) {
+    if (
+      !isFiniteTimestamp(page.nextCursor.updatedAt) ||
+      !page.nextCursor.recordId ||
+      !['note', 'folder', 'note-version', 'tombstone'].includes(splitCursorRecordKey(page.nextCursor.recordId)[0])
+    ) {
       throw new Error('Cloud provider returned an invalid sync cursor.');
     }
     if (previousCursor && compareCursors(page.nextCursor, previousCursor) <= 0) {
@@ -327,8 +357,25 @@ export async function runCloudSyncCycle(
           due.map((entry) => entry.mutation),
           signal
         );
+        if (
+          !result ||
+          !Array.isArray(result.acceptedOperationIds) ||
+          !Array.isArray(result.rejected) ||
+          !isFiniteTimestamp(result.serverTime)
+        ) {
+          throw new Error('Cloud provider returned an invalid mutation acknowledgement.');
+        }
         const accepted = new Set(result.acceptedOperationIds);
+        if (accepted.size !== result.acceptedOperationIds.length) {
+          throw new Error('Cloud provider returned duplicate accepted operation IDs.');
+        }
         const rejected = new Map(result.rejected.map((item) => [item.operationId, item]));
+        if (rejected.size !== result.rejected.length) {
+          throw new Error('Cloud provider returned duplicate rejected operation IDs.');
+        }
+        if (result.rejected.some((item) => typeof item.retryable !== 'boolean' || typeof item.reason !== 'string')) {
+          throw new Error('Cloud provider returned a malformed mutation rejection.');
+        }
         for (const id of [...accepted, ...rejected.keys()]) {
           if (!sentIds.has(id)) throw new Error('Cloud provider acknowledged an operation that was not sent.');
         }

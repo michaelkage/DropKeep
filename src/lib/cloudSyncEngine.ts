@@ -336,7 +336,7 @@ export async function runCloudSyncCycle(
   const {
     adapter,
     workspaceId,
-    store = indexedDbCloudSyncStateStore,
+    store,
     applyRemoteRecords,
     signal,
     now = Date.now,
@@ -375,6 +375,7 @@ export async function runCloudSyncCycle(
       validatePage(page, workspaceId, cursor);
       if (page.records.length > 0) {
         await applyRemoteRecords(page.records);
+        assertProfileUnchanged();
         pulledRecords += page.records.length;
       }
       if (page.nextCursor) cursor = page.nextCursor;

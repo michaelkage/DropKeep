@@ -53,9 +53,9 @@ export interface RunCloudSyncCycleOptions {
   maxBatches?: number;
 }
 
-function storageKey(workspaceId: string): string {
+function storageKey(profileId: string, workspaceId: string): string {
   return getStorageKeyForProfile(
-    getActiveStorageProfile(),
+    profileId,
     `${STORAGE_KEY_PREFIX}${encodeURIComponent(workspaceId)}`
   );
 }
@@ -147,21 +147,29 @@ function normalizeState(value: unknown, workspaceId: string): CloudSyncState {
   };
 }
 
-/** IndexedDB state is automatically isolated by the currently active account profile. */
-export const indexedDbCloudSyncStateStore: CloudSyncStateStore = {
-  async load(workspaceId) {
-    const stored = await get<unknown>(storageKey(workspaceId));
-    return normalizeState(stored, workspaceId);
-  },
-  async save(state) {
-    await set(storageKey(state.workspaceId), state);
-  },
-};
+/** Capture the profile at creation so an in-flight sync cannot write into a newly selected account. */
+export function createIndexedDbCloudSyncStateStore(
+  profileId = getActiveStorageProfile()
+): CloudSyncStateStore {
+  return {
+    async load(workspaceId) {
+      const stored = await get<unknown>(storageKey(profileId, workspaceId));
+      return normalizeState(stored, workspaceId);
+    },
+    async save(state) {
+      await set(storageKey(profileId, state.workspaceId), state);
+    },
+  };
+}
 
 const localLocks = new Map<string, Promise<void>>();
 
-async function withWorkspaceLock<T>(workspaceId: string, task: () => Promise<T>): Promise<T> {
-  const lockName = `dropkeep-cloud-sync:${getActiveStorageProfile()}:${workspaceId}`;
+async function withWorkspaceLock<T>(
+  workspaceId: string,
+  task: () => Promise<T>,
+  profileId = getActiveStorageProfile()
+): Promise<T> {
+  const lockName = `dropkeep-cloud-sync:${profileId}:${workspaceId}`;
   const lockManager = typeof navigator !== 'undefined'
     ? (navigator as Navigator & { locks?: { request<R>(name: string, callback: () => Promise<R>): Promise<R> } }).locks
     : undefined;
@@ -183,17 +191,19 @@ async function withWorkspaceLock<T>(workspaceId: string, task: () => Promise<T>)
 }
 
 export async function loadCloudSyncState(workspaceId: string): Promise<CloudSyncState> {
-  return indexedDbCloudSyncStateStore.load(workspaceId);
+  return createIndexedDbCloudSyncStateStore().load(workspaceId);
 }
 
 export async function enqueueCloudMutation(
   workspaceId: string,
   mutation: CloudMutation,
-  store: CloudSyncStateStore = indexedDbCloudSyncStateStore
+  store?: CloudSyncStateStore
 ): Promise<void> {
   validateMutation(mutation, workspaceId);
+  const profileId = getActiveStorageProfile();
+  const stateStore = store ?? createIndexedDbCloudSyncStateStore(profileId);
   await withWorkspaceLock(workspaceId, async () => {
-    const state = await store.load(workspaceId);
+    const state = await stateStore.load(workspaceId);
     const existing = state.outbox.find((entry) => entry.mutation.operationId === mutation.operationId);
     if (existing) {
       if (JSON.stringify(existing.mutation) !== JSON.stringify(mutation)) {
@@ -207,26 +217,28 @@ export async function enqueueCloudMutation(
       nextAttemptAt: 0,
       blocked: false,
     });
-    await store.save(state);
-  });
+    await stateStore.save(state);
+  }, profileId);
 }
 
 export async function retryBlockedCloudMutation(
   workspaceId: string,
   operationId: string,
-  store: CloudSyncStateStore = indexedDbCloudSyncStateStore
+  store?: CloudSyncStateStore
 ): Promise<boolean> {
+  const profileId = getActiveStorageProfile();
+  const stateStore = store ?? createIndexedDbCloudSyncStateStore(profileId);
   return withWorkspaceLock(workspaceId, async () => {
-    const state = await store.load(workspaceId);
+    const state = await stateStore.load(workspaceId);
     const entry = state.outbox.find((item) => item.mutation.operationId === operationId);
     if (!entry || !entry.blocked) return false;
     entry.blocked = false;
     entry.attempts = 0;
     entry.nextAttemptAt = 0;
     delete entry.lastError;
-    await store.save(state);
+    await stateStore.save(state);
     return true;
-  });
+  }, profileId);
 }
 
 function splitCursorRecordKey(recordKey: string): [string, string] {
@@ -318,9 +330,18 @@ export async function runCloudSyncCycle(
     throw new Error('maxBatches must be between 1 and 100.');
   }
 
+  const profileId = getActiveStorageProfile();
+  const stateStore = store ?? createIndexedDbCloudSyncStateStore(profileId);
+  const assertProfileUnchanged = () => {
+    if (getActiveStorageProfile() !== profileId) {
+      throw new DOMException('Cloud sync stopped because the active account profile changed.', 'AbortError');
+    }
+  };
+
   return withWorkspaceLock(workspaceId, async () => {
+    assertProfileUnchanged();
     if (signal?.aborted) throw new DOMException('Cloud sync was cancelled.', 'AbortError');
-    let state = await store.load(workspaceId);
+    let state = await stateStore.load(workspaceId);
     let pulledRecords = 0;
     let acceptedMutations = 0;
     let cursor = state.cursor;
@@ -328,6 +349,7 @@ export async function runCloudSyncCycle(
     for (let pageNumber = 0; pageNumber < maxPullPages; pageNumber += 1) {
       if (signal?.aborted) throw new DOMException('Cloud sync was cancelled.', 'AbortError');
       const page = await adapter.pullChanges(workspaceId, cursor, signal);
+      assertProfileUnchanged();
       validatePage(page, workspaceId, cursor);
       if (page.records.length > 0) {
         await applyRemoteRecords(page.records);
@@ -335,7 +357,7 @@ export async function runCloudSyncCycle(
       }
       if (page.nextCursor) cursor = page.nextCursor;
       state = { ...state, cursor };
-      await store.save(state);
+      await stateStore.save(state);
       if (!page.hasMore) break;
       if (pageNumber === maxPullPages - 1) {
         throw new Error('Cloud pull page limit reached; run another sync cycle to continue.');
@@ -357,6 +379,7 @@ export async function runCloudSyncCycle(
           due.map((entry) => entry.mutation),
           signal
         );
+        assertProfileUnchanged();
         if (
           !result ||
           !Array.isArray(result.acceptedOperationIds) ||
@@ -409,7 +432,7 @@ export async function runCloudSyncCycle(
             lastError: reason.slice(0, 500),
           }];
         });
-        await store.save(state);
+        await stateStore.save(state);
       } catch (error) {
         if (signal?.aborted) throw error;
         const message = error instanceof Error ? error.message : 'Cloud mutation push failed.';
@@ -423,7 +446,7 @@ export async function runCloudSyncCycle(
             lastError: message.slice(0, 500),
           };
         });
-        await store.save(state);
+        await stateStore.save(state);
         break;
       }
     }
@@ -433,7 +456,7 @@ export async function runCloudSyncCycle(
     const completedAt = now();
     if (state.outbox.length === 0) {
       state.lastSuccessfulSyncAt = completedAt;
-      await store.save(state);
+      await stateStore.save(state);
     }
 
     return {
@@ -444,5 +467,5 @@ export async function runCloudSyncCycle(
       cursor: state.cursor,
       lastSuccessfulSyncAt: state.lastSuccessfulSyncAt,
     };
-  });
+  }, profileId);
 }

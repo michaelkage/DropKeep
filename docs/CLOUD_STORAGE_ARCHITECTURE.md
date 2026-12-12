@@ -1,6 +1,6 @@
 # Cloud storage, accounts and collaboration architecture
 
-Status: provider-neutral contract and configuration safeguards are implemented. Supabase/Neon adapters, account partitioning, remote schema, authentication UI and cloud sync are not implemented yet.
+Status: provider-neutral contract, configuration safeguards and local account namespaces are implemented. A Supabase RLS schema bootstrap is included but has not been applied to a project. Provider adapters, authentication UI and remote sync are not implemented yet.
 
 ## Product decision
 
@@ -41,6 +41,8 @@ Both adapters must implement the following operations:
 The local workspace remains authoritative while offline. Mutations are persisted locally first, then written to a durable provider outbox. Failed writes remain queued with bounded exponential backoff. A successful provider response must not be shown until the server confirms the write.
 
 ## Account and workspace isolation
+
+The local storage layer now supports a local profile that preserves the existing IndexedDB keys and separate provider-subject namespaces (supabase:<subject> / neon:<subject>) for account data. useWorkspaceStore exposes a profile switch that flushes the current workspace, clears in-memory collections, hydrates the destination namespace and coordinates profile changes across open tabs. The current app does not yet expose an account-switching UI or connect a provider session to this API.
 
 The storage model must distinguish:
 
@@ -83,11 +85,14 @@ Realtime is a notification/refresh channel, not the source of truth. Clients re-
 ## Implementation order
 
 1. [x] Define the provider-neutral contract and validate browser-safe provider configuration.
-2. Add account/workspace identity and local storage partitioning without breaking existing single-user data. Migrate the current default workspace once and keep a rollback-safe backup.
-3. Add the Supabase adapter, including Auth, RLS schema, attachment Storage, durable outbox and sync tests.
-4. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
-5. Add workspace membership, invites, roles, note-level realtime refresh and presence.
-6. Add conflict hardening, account switching, provider disconnect/recovery and migration between providers.
+2. [x] Add provider-subject local storage namespaces while preserving the existing local profile and its keys; flush and hydrate profile changes safely.
+3. [x] Add a Supabase workspace/RLS schema bootstrap, private attachment bucket policies and an idempotent mutation RPC. It has not been applied to a real project.
+4. Add the Supabase adapter, including Auth, session storage, attachment Storage, durable outbox and integration tests.
+5. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
+6. Add workspace membership, invites, roles, note-level realtime refresh and presence.
+7. Add conflict hardening, provider session lifecycle, recovery and migration between providers.
+
+See [Supabase BYO-project setup](SUPABASE_SETUP.md) for the schema bootstrap and its current limitations.
 
 ## GitHub Pages compatibility
 

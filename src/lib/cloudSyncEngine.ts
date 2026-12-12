@@ -457,7 +457,10 @@ export async function runCloudSyncCycle(
         });
         await stateStore.save(state);
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (
+          signal?.aborted ||
+          (error instanceof DOMException && error.name === 'AbortError')
+        ) throw error;
         const message = error instanceof Error ? error.message : 'Cloud mutation push failed.';
         state.outbox = state.outbox.map((entry) => {
           if (!sentIds.has(entry.mutation.operationId)) return entry;

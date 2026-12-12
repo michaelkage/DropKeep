@@ -508,6 +508,13 @@ revoke all on public.dropkeep_records from anon, public;
 revoke all on public.dropkeep_mutations from anon, public;
 revoke all on public.dropkeep_attachments from anon, public;
 
+-- Clear any project-wide default grants before applying this schema's least-privilege set.
+revoke all on public.dropkeep_workspaces from authenticated;
+revoke all on public.dropkeep_workspace_members from authenticated;
+revoke all on public.dropkeep_records from authenticated;
+revoke all on public.dropkeep_mutations from authenticated;
+revoke all on public.dropkeep_attachments from authenticated;
+
 grant select, insert, update on public.dropkeep_workspaces to authenticated;
 grant select on public.dropkeep_workspace_members to authenticated;
 grant select, insert, update on public.dropkeep_records to authenticated;

@@ -86,13 +86,13 @@ Realtime is a notification/refresh channel, not the source of truth. Clients re-
 
 1. [x] Define the provider-neutral contract and validate browser-safe provider configuration.
 2. [x] Add provider-subject local storage namespaces while preserving the existing local profile and its keys; flush and hydrate profile changes safely.
-3. [x] Add a Supabase workspace/RLS schema bootstrap, private attachment bucket policies and an idempotent mutation RPC. It has not been applied to a real project.
+3. [x] Add a Supabase workspace/RLS schema bootstrap, private attachment bucket policies, a validated idempotent mutation RPC and stable cursor pull RPC. Direct browser writes to record/mutation tables are withheld; the server rejects Local-only notes and note attachments without workspace-owned uploaded objects. The SQL has not been applied to a real project.
 4. Add the Supabase adapter, including Auth, session storage, attachment Storage, durable outbox and integration tests.
 5. Add the Neon API adapter using the same contract and server-side database credentials. Add JWT verification and server integration tests.
 6. Add workspace membership, invites, roles, note-level realtime refresh and presence.
 7. Add conflict hardening, provider session lifecycle, recovery and migration between providers.
 
-See [Supabase BYO-project setup](SUPABASE_SETUP.md) for the schema bootstrap and its current limitations.
+See [Supabase BYO-project setup](SUPABASE_SETUP.md) for the schema bootstrap and its current limitations. Its public write RPC is SECURITY INVOKER and delegates to a private, auth-checked SECURITY DEFINER routine; private helpers are not intended to be added to the project's exposed Data API schemas.
 
 ## GitHub Pages compatibility
 

@@ -503,7 +503,7 @@ create policy dropkeep_attachment_objects_delete
 -- Realtime is only a change notification. Clients still re-fetch through RLS.
 alter table public.dropkeep_records replica identity full;
 
-do $$
+do $dropkeep$
 begin
   if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
     and not exists (

@@ -411,9 +411,12 @@ export async function deleteAttachmentBlob(key: string): Promise<void> {
 }
 
 export async function consumePendingShareTarget(): Promise<ShareTargetPayload | null> {
-  const payload = await storageGet<ShareTargetPayload>(SHARE_TARGET_KEY);
+  // The service worker writes this device-global handoff key without access to
+  // the active account profile. Consume it globally, then create the note in
+  // whichever profile is active in the foreground app.
+  const payload = await get<ShareTargetPayload>(SHARE_TARGET_KEY);
   if (!payload) return null;
-  await storageDel(SHARE_TARGET_KEY);
+  await del(SHARE_TARGET_KEY);
   return payload;
 }
 

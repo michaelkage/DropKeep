@@ -292,7 +292,7 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
       records,
       nextCursor: last
         ? { updatedAt: last.updatedAt, recordId: `${last.kind}:${last.id}` }
-        : cursor,
+        : null,
       hasMore,
     };
   }
@@ -365,7 +365,9 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
       signal,
     });
     if (!metadata.ok) {
-      await this.removeUploadedObject(session, objectKey).catch(() => undefined);
+      // Do not delete the object here: x-upsert may have replaced an existing
+      // object already referenced by a note. Orphan cleanup is a separate,
+      // metadata-aware maintenance operation.
       throw new Error(asErrorMessage(await this.readBody(metadata), 'Attachment metadata registration failed.'));
     }
     const etag = upload.headers.get('ETag') || undefined;
@@ -588,16 +590,4 @@ export class SupabaseCloudAdapter implements CloudProviderAdapter<SupabaseProjec
     return body as T;
   }
 
-  private async removeUploadedObject(session: StoredSession, objectKey: string): Promise<void> {
-    const response = await this.fetcher(
-      `${session.config.projectUrl}/storage/v1/object/${BUCKET}/${encodeObjectKey(objectKey)}`,
-      {
-        method: 'DELETE',
-        headers: this.authHeaders(session.config, session.accessToken),
-      }
-    );
-    if (!response.ok && response.status !== 404) {
-      throw new Error(asErrorMessage(await this.readBody(response), 'Uploaded attachment cleanup failed.'));
-    }
-  }
 }

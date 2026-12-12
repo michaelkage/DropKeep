@@ -202,24 +202,26 @@ describe('cloud sync engine', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  it('compares composite cursors using the database record-kind then record-id order', async () => {
+  it('compares composite cursors using database tuple order, not concatenated-string order', async () => {
     const store = createStore();
-    store.state.cursor = cursor({ updatedAt: 200, recordId: 'note-version:version-1' });
+    store.state.cursor = cursor({ updatedAt: 200, recordId: 'note:note-1' });
     const provider = adapter({
       async pullChanges() {
         return {
-          records: [],
-          nextCursor: cursor({ updatedAt: 200, recordId: 'note:note-1' }),
+          records: [record({ id: 'version-1', kind: 'note-version', updatedAt: 200 })],
+          nextCursor: cursor({ updatedAt: 200, recordId: 'note-version:version-1' }),
           hasMore: false,
         };
       },
     });
-    await expect(runCloudSyncCycle({
+    const result = await runCloudSyncCycle({
       adapter: provider,
       workspaceId,
       store,
       applyRemoteRecords: async () => {},
-    })).rejects.toThrow('non-advancing sync cursor');
+    });
+    expect(result.cursor).toEqual(cursor({ updatedAt: 200, recordId: 'note-version:version-1' }));
+    expect(result.pulledRecords).toBe(1);
   });
 
   it('requires a progressing cursor when the provider says more pages exist', async () => {

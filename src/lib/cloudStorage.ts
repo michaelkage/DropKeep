@@ -108,6 +108,15 @@ export interface CloudProviderSession {
   expiresAt: number | null;
 }
 
+export interface SupabasePasswordCredentials {
+  provider: 'supabase';
+  method: 'password';
+  email: string;
+  password: string;
+}
+
+export type CloudConnectCredentials = SupabasePasswordCredentials;
+
 export interface SupabaseProjectConfig {
   provider: 'supabase';
   projectUrl: string;
@@ -123,7 +132,11 @@ export type CloudProviderConfig = SupabaseProjectConfig | NeonApiConfig;
 
 export interface CloudProviderAdapter<C extends CloudProviderConfig = CloudProviderConfig> {
   readonly id: CloudProviderId;
-  connect(config: C, signal?: AbortSignal): Promise<CloudProviderSession>;
+  connect(
+    config: C,
+    credentials?: CloudConnectCredentials,
+    signal?: AbortSignal
+  ): Promise<CloudProviderSession>;
   restoreSession(signal?: AbortSignal): Promise<CloudProviderSession | null>;
   disconnect(): Promise<void>;
   getIdentity(): Promise<CloudIdentity | null>;

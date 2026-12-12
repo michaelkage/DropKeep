@@ -48,6 +48,8 @@ describe('Supabase BYO-project schema safeguards', () => {
     expect(schema).toContain('grant select on public.dropkeep_records to authenticated;');
     expect(schema).not.toContain('grant select, insert, update on public.dropkeep_records to authenticated;');
     expect(schema).not.toContain('grant insert on public.dropkeep_mutations to authenticated;');
+    expect(schema).toContain("raise exception 'authentication required'");
+    expect(schema).toContain('private.dropkeep_uploaded_attachment_exists(uuid, text) to authenticated;');
     expect(schema).toContain('create or replace function public.dropkeep_pull_changes(');
     expect(schema).toContain(
       'grant execute on function public.dropkeep_pull_changes(uuid, timestamptz, text, integer) to authenticated;'

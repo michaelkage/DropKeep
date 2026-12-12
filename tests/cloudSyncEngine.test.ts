@@ -143,6 +143,45 @@ describe('cloud sync engine', () => {
     expect(result.cursor).toEqual(cursor({ updatedAt: 201, recordId: 'note:second' }));
   });
 
+  it('rejects pages that are not ordered by timestamp and database record tuple', async () => {
+    const provider = adapter({
+      async pullChanges() {
+        return {
+          records: [
+            record({ id: 'later-kind', kind: 'note-version', updatedAt: 200 }),
+            record({ id: 'earlier-kind', kind: 'note', updatedAt: 200 }),
+          ],
+          nextCursor: cursor({ updatedAt: 200, recordId: 'note:earlier-kind' }),
+          hasMore: false,
+        };
+      },
+    });
+    await expect(runCloudSyncCycle({
+      adapter: provider,
+      workspaceId,
+      store: createStore(),
+      applyRemoteRecords: async () => {},
+    })).rejects.toThrow('stable cursor order');
+  });
+
+  it('rejects a cursor that skips past the final record in a page', async () => {
+    const provider = adapter({
+      async pullChanges() {
+        return {
+          records: [record({ id: 'note-a', updatedAt: 200 })],
+          nextCursor: cursor({ updatedAt: 201, recordId: 'note:note-z' }),
+          hasMore: false,
+        };
+      },
+    });
+    await expect(runCloudSyncCycle({
+      adapter: provider,
+      workspaceId,
+      store: createStore(),
+      applyRemoteRecords: async () => {},
+    })).rejects.toThrow('does not match the last record');
+  });
+
   it('rejects cross-workspace provider records before applying them', async () => {
     const apply = vi.fn(async () => {});
     const provider = adapter({

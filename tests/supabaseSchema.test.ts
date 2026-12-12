@@ -50,6 +50,9 @@ describe('Supabase BYO-project schema safeguards', () => {
     );
     expect(schema).toContain('primary key (workspace_id, operation_id)');
     expect(schema).toContain('on conflict (workspace_id, operation_id) do nothing');
+    expect(schema).toContain('get diagnostics inserted_rows = row_count;');
+    expect(schema).toContain("(r.record_kind, r.record_id) > (");
+    expect(schema).toContain("date_trunc('milliseconds', clock_timestamp())");
   });
 
   it('scopes private attachment objects and supports upsert policies', () => {
